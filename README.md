@@ -115,7 +115,13 @@ normalized `{ items, page, limit, total?, total_pages?, has_more }` envelope.
 (write), `azeer_set_contact_custom_fields` (write).
 
 **Messaging:** `azeer_send_message` (write — WhatsApp text/media/template, Instagram
-text/media), `azeer_get_message`, `azeer_get_message_status`, `azeer_list_contact_messages`.
+text/media), `azeer_list_templates`, `azeer_get_message`, `azeer_get_message_status`,
+`azeer_list_contact_messages`.
+
+> Sending a WhatsApp template: pass `template.id` (the numeric Azeer template id) **or**
+> `template.template_id` + `template.language` (the registered name like `utility_one`
+> plus its language code). The display "name" is not a lookup key. Use
+> `azeer_list_templates` to find the exact id / name / language of approved templates.
 
 **Conversations:** `azeer_list_conversations`, `azeer_get_conversation`,
 `azeer_list_conversation_messages`, `azeer_assign_conversation` (write),

@@ -174,6 +174,72 @@ describe("messaging", () => {
     const res = await call("azeer_send_message", { channel: "whatsapp", to: "15551234", type: "template" });
     expect(res.isError).toBe(true);
   });
+
+  it("sends a template by numeric id", async () => {
+    let body: any;
+    mockServer.use(
+      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
+        body = await request.json();
+        return HttpResponse.json({ success: true });
+      }),
+    );
+    const res = await call("azeer_send_message", {
+      channel: "whatsapp",
+      to: "15551234",
+      type: "template",
+      template: { id: 6402 },
+    });
+    expect(res.isError).toBeFalsy();
+    expect(body.template.id).toBe(6402);
+  });
+
+  it("sends a template by template_id + language", async () => {
+    let body: any;
+    mockServer.use(
+      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
+        body = await request.json();
+        return HttpResponse.json({ success: true });
+      }),
+    );
+    await call("azeer_send_message", {
+      channel: "whatsapp",
+      to: "15551234",
+      type: "template",
+      template: { template_id: "utility_one", language: "en" },
+    });
+    expect(body.template.template_id).toBe("utility_one");
+    expect(body.template.language).toBe("en");
+  });
+
+  it("rejects a template with neither id nor template_id+language", async () => {
+    const res = await call("azeer_send_message", {
+      channel: "whatsapp",
+      to: "15551234",
+      type: "template",
+      template: { template_id: "utility_one" }, // missing language
+    });
+    expect(res.isError).toBe(true);
+    expect((data(res) as { code: string }).code).toBe("invalid_input");
+  });
+
+  it("list_templates normalizes the nested page response", async () => {
+    let url = "";
+    mockServer.use(
+      http.get(`${BASE}/v1/template/`, ({ request }) => {
+        url = request.url;
+        return HttpResponse.json({
+          success: true,
+          data: { items: [{ id: 6402, template_id: "utility_one", language: "en" }], page: 1, pageSize: 20, totalItems: 1, totalPages: 1 },
+        });
+      }),
+    );
+    const res = await call("azeer_list_templates", { search: "utility" });
+    const pageEnv = data(res) as { items: unknown[]; has_more: boolean; total?: number };
+    expect(pageEnv.items).toHaveLength(1);
+    expect(pageEnv.total).toBe(1);
+    expect(pageEnv.has_more).toBe(false);
+    expect(url).toContain("search=utility");
+  });
 });
 
 describe("conversations", () => {

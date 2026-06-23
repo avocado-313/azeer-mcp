@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { azeerRequest } from "../azeer/client.js";
-import { clampLimit, normalizeV1 } from "../azeer/pagination.js";
+import { clampLimit, normalizePageResponse, normalizeV1 } from "../azeer/pagination.js";
 import { limitField, pageField } from "../schemas/common.js";
 import { AzeerToolError } from "../util/errors.js";
 import { registerTool } from "./registry.js";
@@ -11,8 +11,22 @@ const IG_TYPES = ["text", "image", "video", "audio"] as const;
 
 const templateSchema = z
   .object({
-    name: z.string().min(1).describe("Approved WhatsApp template name."),
-    language: z.string().min(2).describe("Template language code, e.g. 'en' or 'en_US'."),
+    id: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Azeer internal template id (from azeer_list_templates). Most reliable; resolves directly."),
+    template_id: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Registered template name, e.g. 'utility_one'. Requires 'language'. (This is NOT a display label.)"),
+    language: z
+      .string()
+      .min(2)
+      .optional()
+      .describe("Template language code, e.g. 'en', 'en_US', 'ar'. Required when using template_id."),
     components: z
       .array(z.record(z.string(), z.unknown()))
       .optional()
@@ -22,7 +36,10 @@ const templateSchema = z
       .optional()
       .describe("Named variable substitutions for the template, if your workspace uses them."),
   })
-  .describe("WhatsApp template payload (required when type='template').");
+  .describe(
+    "WhatsApp template payload (required when type='template'). Provide either 'id', or 'template_id' + 'language'. " +
+      "Use azeer_list_templates to discover the id/name/language of approved templates.",
+  );
 
 function buildWhatsAppBody(args: SendArgs): Record<string, unknown> {
   const base: Record<string, unknown> = {
@@ -47,9 +64,17 @@ function buildWhatsAppBody(args: SendArgs): Record<string, unknown> {
     case "document":
       requireMedia(args);
       return { ...base, document: { link: args.media_url, caption: args.caption, filename: args.filename } };
-    case "template":
-      if (!args.template) throw new AzeerToolError("invalid_input", "template is required when type='template'.");
-      return { ...base, template: args.template };
+    case "template": {
+      const t = args.template;
+      if (!t) throw new AzeerToolError("invalid_input", "template is required when type='template'.");
+      if (t.id === undefined && !(t.template_id && t.language)) {
+        throw new AzeerToolError(
+          "invalid_input",
+          "Provide template.id, or template.template_id + template.language. Use azeer_list_templates to look these up.",
+        );
+      }
+      return { ...base, template: t };
+    }
     default:
       throw new AzeerToolError("invalid_input", `Unsupported WhatsApp message type '${args.type}'.`);
   }
@@ -118,6 +143,30 @@ export function registerMessagingTools(server: McpServer): void {
         return azeerRequest("/v1/message/send", { method: "POST", body: buildWhatsAppBody(args) });
       }
       return azeerRequest("/v1/instagram/send", { method: "POST", body: buildInstagramBody(args) });
+    },
+  });
+
+  registerTool(server, {
+    name: "azeer_list_templates",
+    title: "List WhatsApp templates",
+    description:
+      "List the workspace's WhatsApp message templates (with their id, template_id/name, language, status, and " +
+      "category). Use this to resolve the exact id or template_id + language to pass to azeer_send_message.",
+    inputSchema: {
+      search: z.string().optional().describe("Search by name."),
+      language: z.string().optional().describe("Filter by language code, e.g. 'en'."),
+      status: z.string().optional().describe("Filter by status, e.g. 'approved', 'pending', 'rejected'."),
+      category: z.enum(["AUTHENTICATION", "MARKETING", "UTILITY"]).optional().describe("Filter by category."),
+      type: z.string().optional().describe("Filter by type, e.g. 'simple', 'rich', 'button'."),
+      page: pageField,
+      limit: limitField,
+    },
+    handler: async ({ search, language, status, category, type, page, limit }) => {
+      const lim = clampLimit(limit);
+      const env = await azeerRequest<{ data?: Record<string, unknown> }>("/v1/template/", {
+        query: { search, lang: language, status, category, type, page, pageSize: lim },
+      });
+      return normalizePageResponse(env, page, lim);
     },
   });
 

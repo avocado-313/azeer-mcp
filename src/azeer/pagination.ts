@@ -71,3 +71,33 @@ export function normalizeV2<T>(env: V2Envelope<T>, requestedPage: number, reques
 export function pageToOffset(page: number, limit: number): number {
   return Math.max(0, (Math.max(page, 1) - 1) * limit);
 }
+
+interface PageResponseEnvelope<T> {
+  data?: {
+    items?: T[];
+    page?: number;
+    pageSize?: number;
+    totalItems?: number;
+    totalPages?: number;
+  };
+}
+
+/**
+ * Normalize core's nested PaginatedPageResponse shape
+ * (`{data:{items,page,pageSize,totalItems,totalPages}}`), used by e.g.
+ * `GET /v1/template/`.
+ */
+export function normalizePageResponse<T>(
+  env: PageResponseEnvelope<T>,
+  requestedPage: number,
+  requestedLimit: number,
+): NormalizedPage<T> {
+  const d = env.data ?? {};
+  const items = d.items ?? [];
+  const page = d.page ?? requestedPage;
+  const limit = d.pageSize ?? requestedLimit;
+  const total = d.totalItems;
+  const totalPages = d.totalPages ?? (total !== undefined ? Math.ceil(total / Math.max(limit, 1)) : undefined);
+  const hasMore = totalPages !== undefined ? page < totalPages : items.length >= limit;
+  return { items, page, limit, total, total_pages: totalPages, has_more: hasMore };
+}
