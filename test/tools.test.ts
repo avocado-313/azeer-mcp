@@ -185,12 +185,20 @@ describe("messaging", () => {
     );
     const res = await call("azeer_send_message", {
       channel: "whatsapp",
-      to: "15551234",
+      to: "201115955248",
       type: "template",
-      template: { id: 6402 },
+      source: "agent",
+      template: { id: 6402, argument: { HEADER: [], BODY: ["test"], FOOTER: [], BUTTONS: [] } },
     });
     expect(res.isError).toBeFalsy();
-    expect(body.template.id).toBe(6402);
+    // Must match the known-working core payload (agent_id/preview_url are server-side).
+    expect(body).toEqual({
+      to: "201115955248",
+      type: "template",
+      recipient_type: "individual",
+      source: "agent",
+      template: { id: 6402, argument: { HEADER: [], BODY: ["test"], FOOTER: [], BUTTONS: [] } },
+    });
   });
 
   it("sends a template by template_id + language", async () => {

@@ -34,7 +34,11 @@ const templateSchema = z
     argument: z
       .record(z.string(), z.unknown())
       .optional()
-      .describe("Named variable substitutions for the template, if your workspace uses them."),
+      .describe(
+        "Variable values keyed by component, e.g. {\"HEADER\":[],\"BODY\":[\"test\"],\"FOOTER\":[],\"BUTTONS\":[]}. " +
+          "BODY holds the ordered body variables (one array entry per {{n}} placeholder). Required for templates " +
+          "that contain variables.",
+      ),
   })
   .describe(
     "WhatsApp template payload (required when type='template'). Provide either 'id', or 'template_id' + 'language'. " +
