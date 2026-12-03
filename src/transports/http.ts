@@ -18,8 +18,9 @@ function extractBearer(header: string | undefined): string | undefined {
  * Azeer credential via `Authorization: Bearer`, scoped through runWithAuth so
  * many tenants can share one process with no cross-tenant leakage. Operates in
  * stateless mode: a fresh server+transport per request.
+ * Resolves to a function that stops accepting connections and waits for in-flight requests.
  */
-export async function startHttp(): Promise<void> {
+export async function startHttp(): Promise<() => Promise<void>> {
   const config = loadConfig();
   const app = express();
   app.use(express.json({ limit: "1mb" }));
@@ -33,6 +34,7 @@ export async function startHttp(): Promise<void> {
         res.setHeader("Vary", "Origin");
         res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version");
         res.setHeader("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+        res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
       }
       if (req.method === "OPTIONS") {
         res.sendStatus(204);
@@ -65,8 +67,10 @@ export async function startHttp(): Promise<void> {
     }
 
     // Stateless: a new server + transport per request, torn down on close.
+    // JSON responses (no SSE) let PostHog analytics return its session token in
+    // Mcp-Session-Id, so calls from one client correlate across requests.
     const server = createServer();
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();
       void server.close();
@@ -100,7 +104,11 @@ export async function startHttp(): Promise<void> {
   app.get("/mcp", methodNotAllowed);
   app.delete("/mcp", methodNotAllowed);
 
-  app.listen(config.port, () => {
+  const httpServer = app.listen(config.port, () => {
     logger.info({ port: config.port, baseUrl: config.azeerBaseUrl }, "azeer-mcp http listening (/mcp, /health)");
   });
+  return () =>
+    new Promise<void>((resolve, reject) => {
+      httpServer.close((err) => (err ? reject(err) : resolve()));
+    });
 }

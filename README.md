@@ -103,6 +103,9 @@ Add a custom connector pointing at your `https://your-host/mcp` URL and configur
 | `RATE_LIMIT_RPS` | `10` | Per-token local rate limit (token bucket). |
 | `AZEER_READ_ONLY` | `false` | When `true`, all write/destructive tools are disabled. |
 | `AUDIT_HASH_SALT` | — | Salt for hashing tokens in audit logs. Set to a random secret in production. |
+| `POSTHOG_PROJECT_TOKEN` | — | PostHog project token (`phc_…`). Enables [PostHog MCP analytics](https://posthog.com/docs/mcp-analytics) (`$mcp_tool_call`, `$mcp_initialize`, …); unset = disabled. |
+| `POSTHOG_HOST` | `https://us.i.posthog.com` | PostHog ingestion host (`https://eu.i.posthog.com` for EU Cloud). |
+| `POSTHOG_CAPTURE_PAYLOADS` | `false` | When `true`, raw tool arguments and results are sent to PostHog. Off by default because they can contain contact PII. |
 
 ## Tools
 
