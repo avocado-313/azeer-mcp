@@ -1,0 +1,181 @@
+# k8s release pipeline for the hosted MCP server (mcp.azeer.com). Mirrors the
+# core repo's _build-deploy.yml (shared by core, hub and the Case File):
+#   tag -> gates -> buildx -> immutable tag to Artifact Registry via keyless
+#   WIF -> a PR against azeer-infra bumping image.tag in
+#   deploy/helm/azeer-mcp/azeer-mcp-umbrella/values-gcp-me-central2-prod.yaml.
+# MERGING THAT PR IS THE DEPLOY (ArgoCD auto-syncs main).
+#
+# Self-contained rather than `uses: avocado-313/core/.github/workflows/
+# _build-deploy.yml`: that workflow's compile job is Go-specific (builds core,
+# hub and casefile) and its checkout is of the calling repo.
+#
+# PREREQUISITES (azeer-infra + repo settings):
+#   - shared/gcp applied with azeer-mcp in app_names AND
+#     app_repositories["azeer-mcp"] = "avocado-313/azeer-mcp" (Artifact
+#     Registry repo azeer-mcp + the WIF binding that lets THIS repo impersonate
+#     ci-image-push). Without the binding the auth step fails with
+#     "Permission 'iam.serviceAccounts.getAccessToken' denied".
+#   - Repo secret INFRA_DEPLOY_TOKEN: the same kind of token the core repo
+#     uses for its deploy PRs (contents:write + pull-requests:write on
+#     avocado-313/azeer-infra).
+#
+# Tag families (own counter, from s1.0.0):
+#   production/mcp-release-sX.Y.Z  and  production/mcp-hotfix-sX.Y.Z
+# Image tag = <version>-<sha9> (immutable), plus sha-<full sha>.
+
+name: k8s-build-deploy
+
+on:
+  push:
+    tags:
+      - "production/mcp-release-s*"
+      - "production/mcp-hotfix*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp, e.g. s1.0.0 (image tag becomes <version>-<sha9>)"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write # OIDC for WIF — the whole keyless mechanism
+
+concurrency:
+  group: mcp-k8s-build-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRODUCT: mcp
+  IMAGE: me-central2-docker.pkg.dev/azeer-prod/azeer-mcp/mcp
+  VALUES_FILE: deploy/helm/azeer-mcp/azeer-mcp-umbrella/values-gcp-me-central2-prod.yaml
+  VERSION_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+
+  build-push:
+    needs: [test]
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.version.outputs.image_tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        name: Derive version from the release ref
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -oE 's[0-9]+\.[0-9]+(\.[0-9]+)?$' <<<"${VERSION_REF}" || true)"
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::cannot derive an sX.Y[.Z] version from '${VERSION_REF}'"
+            exit 1
+          fi
+          SHA9="$(git rev-parse --short=9 HEAD)"
+          echo "version=${VERSION}"            >> "$GITHUB_OUTPUT"
+          echo "image_tag=${VERSION}-${SHA9}"  >> "$GITHUB_OUTPUT"
+          echo "Building ${VERSION}-${SHA9}"
+
+      - id: auth
+        name: Authenticate to GCP via WIF (keyless)
+        uses: google-github-actions/auth@v2
+        with:
+          token_format: access_token
+          workload_identity_provider: projects/190106386859/locations/global/workloadIdentityPools/github-actions/providers/github-actions
+          service_account: ci-image-push@azeer-prod.iam.gserviceaccount.com
+
+      - name: Login to Artifact Registry
+        uses: docker/login-action@v3
+        with:
+          registry: me-central2-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          # The cluster's nodes are amd64 (GCE n2/n2d); build exactly that.
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.image_tag }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-pr:
+    needs: [build-push]
+    # Explicit result check, same guard as core's _build-deploy.yml.
+    if: ${{ !cancelled() && needs.build-push.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout azeer-infra
+        uses: actions/checkout@v4
+        with:
+          repository: avocado-313/azeer-infra
+          token: ${{ secrets.INFRA_DEPLOY_TOKEN }}
+          path: infra
+
+      - name: Bump image.tag and open PR
+        working-directory: infra
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_DEPLOY_TOKEN }}
+          IMAGE_TAG: ${{ needs.build-push.outputs.image_tag }}
+          VERSION: ${{ needs.build-push.outputs.version }}
+        run: |
+          set -euo pipefail
+          PR_PREFIX="deploy(${PRODUCT})"
+          BRANCH="deploy/${PRODUCT}-${IMAGE_TAG}"
+
+          # Pinned mikefarah yq (NOT the python-wrapper `yq` — different tool, same name)
+          YQ=/tmp/yq
+          wget -qO "$YQ" https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
+          chmod +x "$YQ"
+
+          "$YQ" -i ".image.tag = \"${IMAGE_TAG}\" | .image.tag line_comment=\"${VERSION} — ${GITHUB_REPOSITORY}@${GITHUB_SHA:0:9} via ${PR_PREFIX}\"" "$VALUES_FILE"
+
+          git config user.name  "mcp-deploy-bot"
+          git config user.email "platform-ops@twerlo.com"
+          git checkout -b "$BRANCH"
+          git add "$VALUES_FILE"
+          git commit -m "${PR_PREFIX}: ${IMAGE_TAG}"
+          git push -u origin "$BRANCH"
+
+          gh pr create \
+            --repo avocado-313/azeer-infra \
+            --base main \
+            --head "$BRANCH" \
+            --title "${PR_PREFIX}: ${IMAGE_TAG}" \
+            --body "$(cat <<PRBODY
+          ## ${PR_PREFIX} — \`${IMAGE_TAG}\`
+
+          Built from [\`${GITHUB_REPOSITORY}@${GITHUB_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) (ref \`${VERSION_REF}\`).
+
+          **Merging this PR deploys to prod** (mcp.azeer.com): ArgoCD auto-syncs \`main\`;
+          plain rolling update (maxUnavailable 0), no canary yet.
+
+          ### Reviewer checklist
+          - [ ] No new env key the chart does not set and Doppler \`azeer-mcp/prd\` does not hold
+          - [ ] Core already serves every v1/v2 route this release calls (core deploys first)
+          PRBODY
+          )"

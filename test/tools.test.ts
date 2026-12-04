@@ -1,298 +1,631 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { http, HttpResponse } from "msw";
-import { beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import type { Principal } from "../src/auth/principal.js";
 import { createServer } from "../src/server.js";
-import { BASE, mockServer } from "./mocks.js";
+import { ALL_TOOLS } from "../src/tools/index.js";
+import { templateVariableCounts } from "../src/tools/messaging.js";
+import { ALL_SCOPES, BASE, meHandler, mockServer } from "./mocks.js";
 
-let client: Client;
+// ── harness ─────────────────────────────────────────────────────────────────
 
-beforeAll(async () => {
-  const server = createServer();
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  client = new Client({ name: "test", version: "0" });
-  await client.connect(clientTransport);
-});
-
-async function call(name: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
-  return (await client.callTool({ name, arguments: args })) as CallToolResult;
+interface Seen {
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  body: unknown;
+  headers: Headers;
 }
 
-function data(result: CallToolResult): unknown {
-  const first = result.content[0];
-  if (!first || first.type !== "text") throw new Error("no text content");
-  return JSON.parse(first.text);
+/** Answer every core call from a route table and record what was asked. */
+function fakeCore(routes: Record<string, { data?: unknown; meta?: unknown; status?: number } | undefined> = {}): Seen[] {
+  const seen: Seen[] = [];
+  mockServer.use(
+    meHandler(),
+    http.all(`${BASE}/v2/*`, async ({ request }) => {
+      const url = new URL(request.url);
+      const text = request.method === "GET" ? "" : await request.text();
+      seen.push({
+        method: request.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        body: text ? JSON.parse(text) : undefined,
+        headers: request.headers,
+      });
+      const r = routes[`${request.method} ${url.pathname}`];
+      if (r?.status === 204) return new HttpResponse(null, { status: 204 });
+      return HttpResponse.json({ success: true, data: r?.data ?? {}, ...(r?.meta ? { meta: r.meta } : {}) }, { status: r?.status ?? 200 });
+    }),
+  );
+  return seen;
 }
 
-describe("tool surface", () => {
-  it("exposes the expected tools and NO broadcast-send/destructive-bulk tools", async () => {
-    const { tools } = await client.listTools();
-    const names = tools.map((t) => t.name);
-    expect(names).toContain("azeer_list_contacts");
-    expect(names).toContain("azeer_get_broadcast");
-    // Hard guardrails: these must never exist.
-    for (const forbidden of [
-      "azeer_create_broadcast",
-      "azeer_send_broadcast",
-      "azeer_delete_broadcast",
-      "azeer_schedule_broadcast",
-      "azeer_create_user",
-      "azeer_delete_contact",
-    ]) {
-      expect(names).not.toContain(forbidden);
+async function connect(principal?: Principal): Promise<Client> {
+  const server = createServer({ principal, canElicit: false });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  const client = new Client({ name: "test", version: "0" });
+  await client.connect(b);
+  return client;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>) {
+  const r = await client.callTool({ name: `azeer_${name}`, arguments: args });
+  const text = (r.content as { type: string; text: string }[])[0]?.text ?? "{}";
+  return { isError: r.isError === true, data: JSON.parse(text) as Record<string, unknown> };
+}
+
+const CONV = "3f1c2a8e-6b7d-4c1e-9a2b-1c2d3e4f5a6b";
+const UUID = "0b5c6a3e-2d1f-4e8a-9b7c-6d5e4f3a2b1c";
+
+// ── catalogue ───────────────────────────────────────────────────────────────
+
+describe("catalogue", () => {
+  it("names, descriptions, scopes and confirmations are consistent", () => {
+    expect(ALL_TOOLS.length).toBeGreaterThanOrEqual(85);
+    for (const t of ALL_TOOLS) {
+      expect(t.name).toMatch(/^[a-z][a-z0-9_]{2,50}$/);
+      expect(t.description.length).toBeGreaterThan(20);
+      for (const s of t.scopes) expect(ALL_SCOPES).toContain(s);
+      if (t.risk === "destructive") expect(t.confirm, t.name).toBeTypeOf("function");
+      if (t.risk === "read") expect(t.confirm, t.name).toBeUndefined();
     }
   });
 
-  it("marks read tools readOnly and the delete tool destructive", async () => {
+  it("calls no v1 route anywhere", () => {
+    const walk = (d: string): string[] =>
+      readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]));
+    for (const f of walk("src")) {
+      expect(readFileSync(f, "utf8"), f).not.toMatch(/["'`]\/v1\/(?!mcp)/);
+    }
+  });
+
+  it("offers only the tools the caller's effective scopes allow", async () => {
+    mockServer.use(meHandler(["contacts:read"]));
+    const p: Principal = {
+      actorType: "delegated",
+      businessId: "b",
+      name: "x",
+      scopes: ALL_SCOPES,
+      effectiveScopes: ["contacts:read"],
+    };
+    const client = await connect(p);
     const { tools } = await client.listTools();
-    const get = tools.find((t) => t.name === "azeer_get_contact");
-    const del = tools.find((t) => t.name === "azeer_delete_workspace_tag");
-    expect(get?.annotations?.readOnlyHint).toBe(true);
-    expect(del?.annotations?.destructiveHint).toBe(true);
-    expect(del?.annotations?.readOnlyHint).toBe(false);
+    const names = tools.map((t) => t.name).sort();
+    expect(names).toEqual(
+      ["azeer_get_contact", "azeer_get_contact_history", "azeer_search_contacts", "azeer_whoami"].sort(),
+    );
+    const { resourceTemplates } = await client.listResourceTemplates();
+    expect(resourceTemplates.map((r) => r.uriTemplate)).toEqual(["azeer://contacts/{contact_id}"]);
+    const { prompts } = await client.listPrompts();
+    expect(prompts).toEqual([]);
+  });
+
+  it("annotates risk for clients", async () => {
+    const client = await connect();
+    const { tools } = await client.listTools();
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    expect(byName.get("azeer_list_tags")?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("azeer_submit_broadcast")?.annotations?.destructiveHint).toBe(true);
+    expect(byName.get("azeer_submit_broadcast")?.inputSchema.properties).toHaveProperty("confirm_token");
+    expect(byName.get("azeer_send_message")?.annotations?.readOnlyHint).toBe(false);
   });
 });
 
-describe("contacts", () => {
-  it("list_contacts hits /v1/contact/ and normalizes", async () => {
-    let url = "";
-    mockServer.use(
-      http.get(`${BASE}/v1/contact/`, ({ request }) => {
-        url = request.url;
-        return HttpResponse.json({ success: true, data: [{ id: 1 }], meta: { total: 1, page: 1, limit: 20, total_pages: 1 } });
-      }),
-    );
-    const res = await call("azeer_list_contacts", { search: "ali", platform: ["whatsapp"] });
-    const page = data(res) as { items: unknown[]; has_more: boolean };
-    expect(page.items).toHaveLength(1);
-    expect(page.has_more).toBe(false);
-    expect(url).toContain("search=ali");
-    expect(url).toContain("platform=whatsapp");
+// ── one contract case per tool ──────────────────────────────────────────────
+
+interface Case {
+  tool: string;
+  args: Record<string, unknown>;
+  method: string;
+  path: string;
+  query?: Record<string, string>;
+  body?: unknown;
+  routes?: Record<string, { data?: unknown; meta?: unknown; status?: number }>;
+  expect?: (data: Record<string, unknown>, seen: Seen[]) => void;
+}
+
+const CASES: Case[] = [
+  // directory
+  { tool: "list_users", args: { search: "sa", status: ["active"], team_ids: [3] }, method: "GET", path: "/v2/users", query: { search: "sa", status: "active", teams: "3", page: "1", limit: "20" } },
+  { tool: "list_teams", args: {}, method: "GET", path: "/v2/teams" },
+  {
+    tool: "list_inboxes",
+    args: {},
+    method: "GET",
+    path: "/v2/inboxes",
+    routes: { "GET /v2/inboxes": { data: [{ id: 1, name: "VIP" }] }, "GET /v2/inboxes/counts": { data: [{ id: 1, count: 7 }] } },
+    expect: (d) => expect(d.items).toEqual([{ id: 1, name: "VIP", count: 7 }]),
+  },
+  {
+    tool: "list_channels",
+    args: { state: ["connected"] },
+    method: "GET",
+    path: "/v2/channels",
+    query: { state: "connected" },
+    routes: { "GET /v2/channels": { data: { whatsapp: [{ id: "ch_a", platform: "whatsapp", details: { client: "x" } }], instagram: [], tiktok: [], web: [] } } },
+    expect: (d) => expect(d.items).toEqual([{ id: "ch_a", platform: "whatsapp" }]),
+  },
+  { tool: "get_channel_health", args: { channel_id: "ch_abc" }, method: "GET", path: "/v2/channels/ch_abc/health" },
+  { tool: "list_segments", args: { search: "vip" }, method: "GET", path: "/v2/segments", query: { search: "vip", page: "1", limit: "25" } },
+  { tool: "get_segment", args: { segment_id: UUID, refresh_count: true }, method: "GET", path: `/v2/segments/${UUID}`, query: { refresh_count: "true" } },
+  {
+    tool: "list_tags",
+    args: {},
+    method: "GET",
+    path: "/v2/tags",
+    routes: { "GET /v2/tags": { data: [{ id: 4, tag: "VIP", colour: "#fff", usage_count: 3 }], meta: { total: 1, page: 1, limit: 50, total_pages: 1 } } },
+    expect: (d) => {
+      expect(d.items).toEqual([{ id: 4, name: "VIP", colour: "#fff", usage_count: 3 }]);
+      expect(d.has_more).toBe(false);
+    },
+  },
+  {
+    tool: "list_custom_fields",
+    args: {},
+    method: "GET",
+    path: "/v2/custom-fields",
+    routes: { "GET /v2/custom-fields": { data: [{ id: UUID, name: "Tier", fieldId: "tier", type: "dropdown", listValues: ["A"] }] } },
+    expect: (d) => expect((d.items as unknown[])[0]).toMatchObject({ field_key: "tier", allowed_values: ["A"] }),
+  },
+  { tool: "list_close_reasons", args: {}, method: "GET", path: "/v2/close-reasons/categories", query: { is_active: "true" } },
+
+  // contacts
+  {
+    tool: "search_contacts",
+    args: { search: "ali", tag_ids: [5] },
+    method: "POST",
+    path: "/v2/contacts",
+    body: {
+      search: "ali",
+      rules: { match: "AND", rules: [{ field_type: "basic", field: "tags", operator: "any_of", values: ["5"] }] },
+      include: ["tags", "conversation"],
+      page: 1,
+      limit: 25,
+    },
+  },
+  { tool: "get_contact", args: { contact_id: 9 }, method: "GET", path: "/v2/contacts/9", query: { include: "tags,custom_fields" } },
+  {
+    tool: "create_contact",
+    args: { name: "Sara", platform_id: "+966500000000", custom_fields: [{ field_key: "tier", value: "A" }] },
+    method: "POST",
+    path: "/v2/contacts/single",
+    body: { display_name: "Sara", platform: "whatsapp", platform_id: "+966500000000", fields: [{ field_id: "tier", value: "A" }] },
+  },
+  { tool: "update_contact", args: { contact_id: 9, email: "a@b.co" }, method: "PATCH", path: "/v2/contacts/9", body: { email: "a@b.co" } },
+  { tool: "tag_contact", args: { contact_id: 9, add: [1], remove: [2] }, method: "POST", path: "/v2/contacts/9/tags", body: { add: [1], remove: [2] } },
+  { tool: "unblock_contact", args: { contact_id: 9 }, method: "DELETE", path: "/v2/contacts/9/block", routes: { "DELETE /v2/contacts/9/block": { status: 204 } } },
+  { tool: "get_contact_history", args: { contact_id: 9 }, method: "GET", path: "/v2/contacts/9/history", query: { limit: "30" } },
+
+  // inbox
+  {
+    tool: "list_conversations",
+    args: { view: "unassigned", limit: 5 },
+    method: "GET",
+    path: "/v2/conversations",
+    query: { type: "unassigned", limit: "5" },
+    routes: { "GET /v2/conversations": { data: [{ id: CONV, contact: { id: 1, name: "A", image: "x" } }], meta: { next_before: "c1", has_more: true } } },
+    expect: (d) => {
+      expect(d.has_more).toBe(true);
+      expect(d.items).toEqual([{ id: CONV, contact: { id: 1, name: "A" } }]);
+    },
+  },
+  { tool: "get_conversation", args: { conversation_id: CONV }, method: "GET", path: `/v2/conversations/${CONV}` },
+  { tool: "count_conversations", args: { team_id: 2 }, method: "GET", path: "/v2/conversations/count", query: { team_id: "2" } },
+  { tool: "search_conversations", args: { query: "x", replied: false, tag_ids: [1, 2] }, method: "GET", path: "/v2/search/conversations", query: { q: "x", replied: "false", tag_ids: "1,2", limit: "20" } },
+  {
+    tool: "get_conversation_messages",
+    args: { conversation_id: CONV },
+    method: "GET",
+    path: `/v2/conversations/${CONV}/messages`,
+    routes: {
+      [`GET /v2/conversations/${CONV}/messages`]: {
+        data: [{ id: "5", direction: "in", type: "text", body: "hi", is_sensitive: false }, { id: "6", type: "mentions", body: "note", is_sensitive: false }],
+        meta: { has_more_before: true, cursor_before: "5" },
+      },
+    },
+    expect: (d) => {
+      expect(d.items).toEqual([{ id: "5", direction: "in", type: "text", body: "hi" }, { id: "6", type: "mentions", body: "note", internal_note: true }]);
+      expect(d.next_cursor).toBeTypeOf("string");
+    },
+  },
+  { tool: "get_message", args: { conversation_id: CONV, message_id: 6 }, method: "GET", path: `/v2/conversations/${CONV}/messages/6` },
+  { tool: "search_messages", args: { query: "refund", direction: "in", status: "failed" }, method: "GET", path: "/v2/search/messages", query: { q: "refund", direction: "in", sent_status: "failed", limit: "20" } },
+  { tool: "list_conversation_attachments", args: { conversation_id: CONV, types: ["image"] }, method: "GET", path: `/v2/conversations/${CONV}/attachments`, query: { type: "image", limit: "30" } },
+  { tool: "assign_conversation", args: { conversation_id: CONV, to: "team", id: 3 }, method: "POST", path: `/v2/conversations/${CONV}/assign`, body: { target_type: "team", target_id: 3 }, routes: { [`POST /v2/conversations/${CONV}/assign`]: { status: 204 } } },
+  { tool: "unassign_conversation", args: { conversation_id: CONV }, method: "POST", path: `/v2/conversations/${CONV}/unassign`, routes: { [`POST /v2/conversations/${CONV}/unassign`]: { status: 204 } } },
+  { tool: "close_conversation", args: { conversation_id: CONV, reason_id: 2 }, method: "POST", path: `/v2/conversations/${CONV}/close`, body: { reason_id: 2 }, routes: { [`POST /v2/conversations/${CONV}/close`]: { status: 204 } } },
+  { tool: "reopen_conversation", args: { conversation_id: CONV }, method: "POST", path: `/v2/conversations/${CONV}/reopen`, routes: { [`POST /v2/conversations/${CONV}/reopen`]: { status: 204 } } },
+  { tool: "mark_conversation_read", args: { conversation_id: CONV, read: false }, method: "POST", path: `/v2/conversations/${CONV}/unread`, routes: { [`POST /v2/conversations/${CONV}/unread`]: { status: 204 } } },
+  { tool: "set_ai_agent", args: { conversation_id: CONV, action: "pause" }, method: "POST", path: `/v2/conversations/${CONV}/ai-agent/pause` },
+  {
+    tool: "add_note",
+    args: { conversation_id: CONV, text: "ping <@4>", client_message_id: "note-00001" },
+    method: "POST",
+    path: `/v2/conversations/${CONV}/notes`,
+    body: { client_message_id: "note-00001", text: "ping <@4>" },
+  },
+
+  // messaging
+  {
+    tool: "send_message",
+    args: { conversation_id: CONV, kind: "text", text: "Hello", client_message_id: "send-00001" },
+    method: "POST",
+    path: `/v2/conversations/${CONV}/messages`,
+    body: { client_message_id: "send-00001", content: { type: "text", text: "Hello" } },
+  },
+  {
+    tool: "send_whatsapp",
+    args: { phone: "+966500000000", template_id: 7, template_variables: { BODY: ["Sara"] }, request_id: "req-000001" },
+    method: "POST",
+    path: "/v2/messages/send",
+    body: { to: { phone: "+966500000000" }, template: { id: 7, variables: { body: ["Sara"] } } },
+    expect: (_d, seen) => expect(seen.find((s) => s.path === "/v2/messages/send")?.headers.get("idempotency-key")).toBe("req-000001"),
+  },
+  { tool: "list_templates", args: { status: ["approved"] }, method: "GET", path: "/v2/templates", query: { status: "approved", page: "1", limit: "25" } },
+  {
+    tool: "get_template",
+    args: { template_id: 7 },
+    method: "GET",
+    path: "/v2/templates/7",
+    routes: { "GET /v2/templates/7": { data: { id: 7, name: "t", components: [{ type: "BODY", text: "Hi {{1}}, order {{2}}" }] } } },
+    expect: (d) => expect(d.variables_needed).toEqual({ BODY: 2 }),
+  },
+  {
+    tool: "create_template",
+    args: { name: "order_shipped", language: "en_US", category: "UTILITY", body_text: "Hi {{1}}", body_examples: ["Sara"], quick_replies: ["Thanks"] },
+    method: "POST",
+    path: "/v2/templates",
+    body: {
+      type: "default",
+      name: "order_shipped",
+      language: "en_US",
+      category: "UTILITY",
+      content: { body: { text: "Hi {{1}}", examples: ["Sara"] }, buttons: [{ kind: "quick_reply", text: "Thanks" }] },
+    },
+  },
+  { tool: "list_media", args: { type: ["image"] }, method: "GET", path: "/v2/media-assets", query: { type: "image", page: "1", limit: "25" } },
+
+  // broadcasts
+  { tool: "list_broadcasts", args: { status: ["draft"] }, method: "GET", path: "/v2/broadcasts", query: { status: "draft", page: "1", limit: "20" } },
+  { tool: "get_broadcast", args: { broadcast_id: 12 }, method: "GET", path: "/v2/broadcasts/12" },
+  {
+    tool: "create_broadcast_draft",
+    args: {
+      name: "Eid",
+      template_id: 7,
+      template_arguments: { BODY: ["x"] },
+      audience: { targets: [{ recipient_type: "segment", segment_id: UUID, tag_id: 99 }], exclude_tag_ids: [3] },
+      request_id: "bc-000001",
+    },
+    method: "POST",
+    path: "/v2/broadcasts",
+    body: {
+      name: "Eid",
+      template_id: 7,
+      template_arguments: { BODY: ["x"] },
+      audience: { targets: [{ recipient_type: "segment", segment_id: UUID }], blacklist: [{ recipient_type: "tag", tag_id: 3 }] },
+      filter_opted_out: true,
+    },
+  },
+  {
+    tool: "update_broadcast_draft",
+    args: { broadcast_id: 12, version: 3, name: "Eid 2" },
+    method: "PATCH",
+    path: "/v2/broadcasts/12",
+    body: { name: "Eid 2" },
+    expect: (_d, seen) => expect(seen.find((s) => s.method === "PATCH")?.headers.get("if-match")).toBe("3"),
+  },
+  { tool: "estimate_broadcast", args: { broadcast_id: 12, per_target: true }, method: "GET", path: "/v2/broadcasts/12/estimate", query: { breakdown: "true" } },
+  { tool: "pause_broadcast", args: { broadcast_id: 12 }, method: "POST", path: "/v2/broadcasts/12/pause" },
+  { tool: "resume_broadcast", args: { broadcast_id: 12 }, method: "POST", path: "/v2/broadcasts/12/resume" },
+  { tool: "get_broadcast_report", args: { broadcast_id: 12 }, method: "GET", path: "/v2/broadcasts/12/summary" },
+  { tool: "list_broadcast_recipients", args: { broadcast_id: 12, reply: "none" }, method: "GET", path: "/v2/broadcasts/12/audience", query: { reply: "none", limit: "50" } },
+  { tool: "send_broadcast_test", args: { broadcast_id: 12, to: "+966500000000" }, method: "POST", path: "/v2/broadcasts/12/test-message", body: { to: "+966500000000" } },
+
+  // settings
+  { tool: "create_tag", args: { name: "VIP", colour: "#ff0000" }, method: "POST", path: "/v2/tags", body: { tag: "VIP", colour: "#ff0000" } },
+  { tool: "update_tag", args: { tag_id: 4, description: "" }, method: "PATCH", path: "/v2/tags/4", body: { description: "" } },
+  {
+    tool: "create_custom_field",
+    args: { name: "Tier", field_key: "tier", type: "dropdown", allowed_values: ["Gold"] },
+    method: "POST",
+    path: "/v2/custom-fields",
+    body: { name: "Tier", field_id: "tier", type: "dropdown", list_values: ["Gold"] },
+  },
+  { tool: "update_custom_field", args: { field_id: UUID, name: "Level" }, method: "PUT", path: `/v2/custom-fields/${UUID}`, body: { name: "Level" } },
+
+  // automation
+  { tool: "list_workflows", args: { trigger_type: ["incoming_webhook"] }, method: "GET", path: "/v2/workflows", query: { trigger_type: "incoming_webhook", include: "input_fields", limit: "25" } },
+  {
+    tool: "run_workflow",
+    args: { workflow_id: UUID, contact: { phone: "+966500000000", channel_id: "ch_a" }, variables: { order: "A1" } },
+    method: "POST",
+    path: `/v2/workflows/${UUID}/runs`,
+    body: { contact: { phone: "+966500000000", channel: "ch_a" }, variables: { order: "A1" } },
+  },
+  { tool: "get_workflow_run", args: { request_id: "req_1" }, method: "GET", path: "/v2/workflows/runs/requests/req_1" },
+  { tool: "request_handoff", args: { workflow_id: UUID, conversation_id: CONV, reason: "VIP" }, method: "POST", path: `/v2/workflows/${UUID}/handoff`, body: { conversation_id: CONV, reason: "VIP" } },
+
+  // insights
+  { tool: "get_csat_summary", args: { from: "2026-11-01", compare: true }, method: "GET", path: "/v2/insights/csat/summary", query: { from: "2026-11-01", compare: "previous_period" } },
+  { tool: "get_csat_trend", args: { granularity: "week" }, method: "GET", path: "/v2/insights/csat/trend", query: { granularity: "week" } },
+  {
+    tool: "get_csat_breakdown",
+    args: { group_by: "agent" },
+    method: "GET",
+    path: "/v2/insights/csat/breakdown",
+    query: { group_by: "agent" },
+    routes: { "GET /v2/insights/csat/breakdown": { data: { rows: Array.from({ length: 150 }, (_, i) => ({ key: String(i) })) } } },
+    expect: (d) => {
+      expect((d.rows as unknown[]).length).toBe(100);
+      expect(d.rows_total).toBe(150);
+    },
+  },
+  { tool: "list_csat_responses", args: { max_score: 2 }, method: "GET", path: "/v2/insights/csat/responses", query: { max_score: "2", limit: "50" } },
+  { tool: "get_contact_csat", args: { contact_id: 9 }, method: "GET", path: "/v2/insights/csat/contacts/9/summary" },
+  { tool: "get_agent_csat", args: { user_id: 4 }, method: "GET", path: "/v2/insights/csat/agents/4/summary" },
+
+  // webhooks
+  { tool: "list_webhook_event_types", args: {}, method: "GET", path: "/v2/webhooks/events" },
+  {
+    tool: "list_webhooks",
+    args: {},
+    method: "GET",
+    path: "/v2/webhooks/endpoints",
+    routes: { "GET /v2/webhooks/endpoints": { data: [{ id: UUID, name: "n", headers: { Authorization: "Bearer s3cret" } }] } },
+    expect: (d) => {
+      expect(JSON.stringify(d)).not.toContain("s3cret");
+      expect((d.items as Record<string, unknown>[])[0]?.headers).toEqual({ Authorization: "••••" });
+    },
+  },
+  { tool: "get_webhook", args: { endpoint_id: UUID }, method: "GET", path: `/v2/webhooks/endpoints/${UUID}` },
+  {
+    tool: "create_webhook",
+    args: { name: "n", url: "https://hooks.example.com/x", events: ["message.created"] },
+    method: "POST",
+    path: "/v2/webhooks/endpoints",
+    body: { name: "n", url: "https://hooks.example.com/x", events: ["message.created"] },
+    routes: { "POST /v2/webhooks/endpoints": { data: { id: UUID, name: "n", secret: "whsec_TOPSECRET", secret_hint: "whsec_…ET" }, status: 201 } },
+    expect: (d) => expect(JSON.stringify(d)).not.toContain("TOPSECRET"),
+  },
+  { tool: "update_webhook", args: { endpoint_id: UUID, version: 2, events: ["a.b"] }, method: "PATCH", path: `/v2/webhooks/endpoints/${UUID}`, body: { base_version: 2, events: ["a.b"] } },
+  { tool: "pause_webhook", args: { endpoint_id: UUID }, method: "POST", path: `/v2/webhooks/endpoints/${UUID}/pause` },
+  {
+    tool: "resume_webhook",
+    args: { endpoint_id: UUID, acknowledge_failures: true },
+    method: "POST",
+    path: `/v2/webhooks/endpoints/${UUID}/resume`,
+    body: { acknowledge_failures: true },
+    routes: { [`POST /v2/webhooks/endpoints/${UUID}/resume`]: { data: { endpoint: { id: UUID }, replayed_deliveries: 3 } } },
+  },
+  { tool: "test_webhook", args: { endpoint_id: UUID }, method: "POST", path: `/v2/webhooks/endpoints/${UUID}/test` },
+  { tool: "list_webhook_deliveries", args: { endpoint_id: UUID, status: "dead" }, method: "GET", path: `/v2/webhooks/endpoints/${UUID}/deliveries`, query: { status: "dead", limit: "50" } },
+  { tool: "retry_webhook_delivery", args: { delivery_id: 77 }, method: "POST", path: "/v2/webhooks/deliveries/77/retry" },
+
+  // work items
+  { tool: "list_work_item_types", args: {}, method: "GET", path: "/v2/work-items/settings/types" },
+  { tool: "list_work_items", args: { stage: ["submitted"], assignee: [4, "none"] }, method: "GET", path: "/v2/work-items", query: { stage: "submitted", assignee_id: "4,none", limit: "25" } },
+  { tool: "get_work_item", args: { work_item_id: "TKT-12" }, method: "GET", path: "/v2/work-items/TKT-12" },
+  {
+    tool: "create_work_item",
+    args: { category: "ticket", type_id: UUID, title: "Refund", contact_id: 9, links: [{ record_type: "conversation", record_id: CONV }] },
+    method: "POST",
+    path: "/v2/work-items",
+    body: { category: "ticket", type_id: UUID, title: "Refund", contact_id: 9, links: [{ record_type: "conversation", record_id: CONV }] },
+  },
+  { tool: "update_work_item", args: { work_item_id: "TKT-12", version: 4, assignee_id: null }, method: "PATCH", path: "/v2/work-items/TKT-12", body: { version: 4, assignee_id: null } },
+  {
+    tool: "change_work_item_status",
+    args: { work_item_id: "TKT-12", version: 4, status_id: UUID, resolution_reason: "refunded" },
+    method: "POST",
+    path: "/v2/work-items/TKT-12/status",
+    body: { version: 4, status_id: UUID, resolution_reason: "refunded" },
+  },
+  { tool: "cancel_work_item", args: { work_item_id: "TKT-12", version: 4, reason: "dup" }, method: "POST", path: "/v2/work-items/TKT-12/cancel", body: { version: 4, cancel_reason: "dup" } },
+  { tool: "reopen_work_item", args: { work_item_id: "TKT-12", version: 5 }, method: "POST", path: "/v2/work-items/TKT-12/reopen", body: { version: 5 } },
+  { tool: "add_work_item_comment", args: { work_item_id: "TKT-12", body: "Called the customer" }, method: "POST", path: "/v2/work-items/TKT-12/comments", body: { body: "Called the customer" } },
+];
+
+const CONFIRMED = ["delete_tag", "delete_custom_field", "submit_broadcast", "cancel_broadcast", "delete_broadcast_draft", "block_contact", "delete_webhook"];
+
+describe("tool contracts", () => {
+  it("covers every tool", () => {
+    const covered = new Set([...CASES.map((c) => c.tool), ...CONFIRMED, "upload_media", "whoami"]);
+    expect(ALL_TOOLS.map((t) => t.name).filter((n) => !covered.has(n))).toEqual([]);
   });
 
-  it("create_contact POSTs the body to /v1/contacts/", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v1/contacts/`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ id: 7, ...(body as object) });
-      }),
-    );
-    const res = await call("azeer_create_contact", {
-      display_name: "Ali",
-      platform_id: "15551234",
-      platform: "whatsapp",
+  for (const c of CASES) {
+    it(`${c.tool} → ${c.method} ${c.path}`, async () => {
+      const seen = fakeCore(c.routes);
+      const client = await connect();
+      const r = await call(client, c.tool, c.args);
+      expect(r.isError, JSON.stringify(r.data)).toBe(false);
+      const hit = seen.find((s) => s.method === c.method && s.path === c.path);
+      expect(hit, JSON.stringify(seen.map((s) => `${s.method} ${s.path}`))).toBeDefined();
+      if (c.query) expect(hit!.query).toEqual(c.query);
+      if (c.body !== undefined) expect(hit!.body).toEqual(c.body);
+      expect(hit!.headers.get("x-api-key")).toBeTruthy();
+      expect(hit!.headers.get("authorization")).toBeNull();
+      c.expect?.(r.data, seen);
     });
-    expect(res.isError).toBeFalsy();
-    expect(body.display_name).toBe("Ali");
-    expect(body.platform).toBe("whatsapp");
+  }
+});
+
+// ── confirmations ───────────────────────────────────────────────────────────
+
+describe("confirmation", () => {
+  const destructive: { tool: string; args: Record<string, unknown>; method: string; path: string; routes?: Case["routes"] }[] = [
+    { tool: "delete_tag", args: { tag_id: 4 }, method: "DELETE", path: "/v2/tags/4", routes: { "GET /v2/tags/4": { data: { tag: "VIP", usage_count: 3 } }, "DELETE /v2/tags/4": { status: 204 } } },
+    { tool: "delete_custom_field", args: { field_id: UUID }, method: "DELETE", path: `/v2/custom-fields/${UUID}`, routes: { [`DELETE /v2/custom-fields/${UUID}`]: { status: 204 } } },
+    {
+      tool: "submit_broadcast",
+      args: { broadcast_id: 12 },
+      method: "POST",
+      path: "/v2/broadcasts/12/submit",
+      routes: { "GET /v2/broadcasts/12": { data: { name: "Eid" } }, "GET /v2/broadcasts/12/estimate": { data: { total_recipients: 1200, total: 30.5, currency: "SAR", sufficient: true } } },
+    },
+    { tool: "cancel_broadcast", args: { broadcast_id: 12 }, method: "POST", path: "/v2/broadcasts/12/cancel" },
+    { tool: "delete_broadcast_draft", args: { broadcast_id: 12 }, method: "DELETE", path: "/v2/broadcasts/12" },
+    { tool: "block_contact", args: { contact_id: 9 }, method: "POST", path: "/v2/contacts/9/block", routes: { "POST /v2/contacts/9/block": { status: 204 } } },
+    { tool: "delete_webhook", args: { endpoint_id: UUID }, method: "DELETE", path: `/v2/webhooks/endpoints/${UUID}` },
+  ];
+
+  for (const d of destructive) {
+    it(`${d.tool} previews first and acts only with the token`, async () => {
+      const seen = fakeCore(d.routes);
+      const client = await connect();
+      const first = await call(client, d.tool, d.args);
+      expect(first.isError).toBe(false);
+      expect(first.data.confirmation_required).toBe(true);
+      expect(seen.some((s) => s.method === d.method && s.path === d.path)).toBe(false);
+
+      const token = first.data.confirm_token as string;
+      const tampered = await call(client, d.tool, { ...d.args, confirm_token: `${token.split(".")[0]}.AAAA` });
+      expect(tampered.isError).toBe(true);
+      expect(seen.some((s) => s.method === d.method && s.path === d.path)).toBe(false);
+
+      const second = await call(client, d.tool, { ...d.args, confirm_token: token });
+      expect(second.isError, JSON.stringify(second.data)).toBe(false);
+      expect(seen.some((s) => s.method === d.method && s.path === d.path)).toBe(true);
+    });
+  }
+
+  it("submit_broadcast shows recipients and cost in the preview", async () => {
+    fakeCore({
+      "GET /v2/broadcasts/12": { data: { name: "Eid", template: { template_id: "eid_offer" } } },
+      "GET /v2/broadcasts/12/estimate": { data: { total_recipients: 1200, total: 30.5, currency: "SAR", sufficient: false } },
+    });
+    const client = await connect();
+    const r = await call(client, "submit_broadcast", { broadcast_id: 12 });
+    const summary = (r.data.preview as { summary: string }).summary;
+    expect(summary).toContain("1200 recipient");
+    expect(summary).toContain("30.5 SAR");
+    expect(summary).toContain("NOT sufficient");
   });
 
-  it("create_contact rejects missing required fields", async () => {
-    const res = await call("azeer_create_contact", { display_name: "x" });
-    expect(res.isError).toBe(true);
+  it("a token for one broadcast does not send another", async () => {
+    fakeCore({ "GET /v2/broadcasts/12": { data: { name: "A" } }, "GET /v2/broadcasts/12/estimate": { data: {} } });
+    const client = await connect();
+    const first = await call(client, "submit_broadcast", { broadcast_id: 12 });
+    const r = await call(client, "submit_broadcast", { broadcast_id: 13, confirm_token: first.data.confirm_token });
+    expect(r.isError).toBe(true);
+    expect(r.data.code).toBe("confirmation_invalid");
   });
+});
 
-  it("upsert updates when a contact matches platform_id", async () => {
-    let patched = false;
+// ── behaviour details ───────────────────────────────────────────────────────
+
+describe("details", () => {
+  it("whoami describes the connection from /v2/api-keys/me", async () => {
     mockServer.use(
-      http.get(`${BASE}/v1/contact/`, () =>
-        HttpResponse.json({ data: [{ id: 42, platform_id: "15551234", platform: "whatsapp" }] }),
+      meHandler(["contacts:read"], {
+        actor_type: "delegated",
+        connection: { app: { name: "Claude" }, user: { id: 4, name: "Omar" }, business_name: "Acme" },
+      }),
+    );
+    const client = await connect();
+    const r = await call(client, "whoami", {});
+    expect(r.data).toMatchObject({
+      acting_as: { kind: "member", user: { id: 4, name: "Omar" } },
+      app: "Claude",
+      workspace: { name: "Acme" },
+      scopes: ["contacts:read"],
+    });
+  });
+
+  it("validates locally before calling core", async () => {
+    const seen = fakeCore();
+    const client = await connect();
+    const r = await call(client, "create_broadcast_draft", {
+      name: "x",
+      template_id: 1,
+      audience: { targets: [{ recipient_type: "tag" }] },
+    });
+    expect(r.isError).toBe(true);
+    expect(r.data.message).toContain("tag needs tag_id");
+    expect(seen.some((s) => s.path === "/v2/broadcasts")).toBe(false);
+  });
+
+  it("maps entitlement (plan) errors outside the envelope", async () => {
+    mockServer.use(
+      meHandler(),
+      http.get(`${BASE}/v2/close-reasons/settings`, () =>
+        HttpResponse.json({ success: false, allowed: false, error_type: "PLAN_LOCKED", message: "Upgrade to use close reasons." }, { status: 403 }),
       ),
-      http.patch(`${BASE}/v1/contacts/42`, async () => {
-        patched = true;
-        return HttpResponse.json({ id: 42 });
+      http.get(`${BASE}/v2/close-reasons/categories`, () => HttpResponse.json({ success: true, data: [] })),
+    );
+    const client = await connect();
+    const r = await call(client, "list_close_reasons", {});
+    expect(r.isError).toBe(true);
+    expect(r.data).toMatchObject({ code: "forbidden", azeer_code: "PLAN_LOCKED", message: "Upgrade to use close reasons." });
+  });
+
+  it("send_message makes a client_message_id when none is given", async () => {
+    const seen = fakeCore();
+    const client = await connect();
+    await call(client, "send_message", { conversation_id: CONV, kind: "text", text: "hi" });
+    const body = seen.find((s) => s.method === "POST")?.body as { client_message_id: string };
+    expect(body.client_message_id).toMatch(/^mcp-[0-9a-f-]{36}$/);
+  });
+
+  it("upload_media reserves, uploads to the signed URL without credentials, and completes", async () => {
+    let put: Headers | undefined;
+    const seen = fakeCore({
+      "POST /v2/media-assets/upload-url": {
+        status: 207,
+        data: [{ index: 0, status: "pending", media_id: "abc", asset_id: 55, upload: { url: "https://storage.test/u", method: "PUT", headers: { "Content-Type": "image/png" } } }],
+      },
+      "POST /v2/media-assets/55/complete": { data: { id: 55, pid: "abc", file_name: "a.png", mime_type: "image/png", type: "image" } },
+    });
+    mockServer.use(
+      http.put("https://storage.test/u", ({ request }) => {
+        put = request.headers;
+        return new HttpResponse(null, { status: 200 });
       }),
     );
-    const res = await call("azeer_upsert_contact", {
-      platform_id: "15551234",
-      platform: "whatsapp",
-      display_name: "Ali",
-    });
-    expect((data(res) as { action: string }).action).toBe("updated");
-    expect(patched).toBe(true);
+    const client = await connect();
+    const r = await call(client, "upload_media", { file_name: "a.png", mime_type: "image/png", content_base64: Buffer.from("png!").toString("base64") });
+    expect(r.isError, JSON.stringify(r.data)).toBe(false);
+    expect(r.data.media_id).toBe("abc");
+    const reserve = seen.find((s) => s.path === "/v2/media-assets/upload-url")?.body as { files: Record<string, unknown>[] };
+    expect(reserve.files[0]).toMatchObject({ size_bytes: 4, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(put?.get("x-api-key")).toBeNull();
+    expect(put?.get("content-type")).toBe("image/png");
   });
 
-  it("upsert creates when no contact matches", async () => {
-    mockServer.use(
-      http.get(`${BASE}/v1/contact/`, () => HttpResponse.json({ data: [] })),
-      http.post(`${BASE}/v1/contacts/`, () => HttpResponse.json({ id: 99 })),
-    );
-    const res = await call("azeer_upsert_contact", {
-      platform_id: "999",
-      platform: "whatsapp",
-      display_name: "New",
-    });
-    expect((data(res) as { action: string }).action).toBe("created");
-  });
-});
-
-describe("messaging", () => {
-  it("sends a WhatsApp text with the {text:{body}} shape to /v1/message/send", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ success: true, data: { id: 1 } });
+  it("counts template variables from components and from content", () => {
+    expect(
+      templateVariableCounts({
+        components: [
+          { type: "HEADER", format: "IMAGE" },
+          { type: "BODY", text: "{{1}} and {{3}}" },
+          { type: "BUTTONS", buttons: [{ type: "URL", url: "https://x/{{1}}" }, { type: "QUICK_REPLY" }] },
+        ],
       }),
-    );
-    const res = await call("azeer_send_message", { channel: "whatsapp", to: "15551234", type: "text", text: "hi" });
-    expect(res.isError).toBeFalsy();
-    expect(body.type).toBe("text");
-    expect(body.text.body).toBe("hi");
-    expect(body.recipient_type).toBe("individual");
+    ).toEqual({ HEADER: 1, BODY: 3, BUTTONS: 2 });
+    expect(templateVariableCounts({ content: { body: { text: "Hi {{name}}, {{name}} {{city}}" } } })).toEqual({ BODY: 2 });
   });
 
-  it("sends WhatsApp media using a link", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ success: true });
-      }),
-    );
-    await call("azeer_send_message", {
-      channel: "whatsapp",
-      to: "15551234",
-      type: "image",
-      media_url: "https://cdn.example.com/a.jpg",
-      caption: "look",
+  it("serves the transcript resource as text", async () => {
+    fakeCore({
+      [`GET /v2/conversations/${CONV}`]: { data: { id: CONV, channel: "whatsapp", contact: { display_name: "Sara" } } },
+      [`GET /v2/conversations/${CONV}/messages`]: {
+        data: [
+          { id: "1", direction: "in", type: "text", body: "Where is my order?", created_at: "t1" },
+          { id: "2", direction: "out", type: "text", body: "On its way", agent: { id: 4, name: "Omar" }, created_at: "t2" },
+        ],
+        meta: {},
+      },
     });
-    expect(body.image.link).toBe("https://cdn.example.com/a.jpg");
-    expect(body.image.caption).toBe("look");
-  });
-
-  it("rejects Instagram send without channel_id", async () => {
-    const res = await call("azeer_send_message", { channel: "instagram", to: "IGSID", type: "text", text: "hi" });
-    expect(res.isError).toBe(true);
-    expect((data(res) as { code: string }).code).toBe("invalid_input");
-  });
-
-  it("rejects a WhatsApp template send without a template", async () => {
-    const res = await call("azeer_send_message", { channel: "whatsapp", to: "15551234", type: "template" });
-    expect(res.isError).toBe(true);
-  });
-
-  it("sends a template by numeric id", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ success: true });
-      }),
-    );
-    const res = await call("azeer_send_message", {
-      channel: "whatsapp",
-      to: "201115955248",
-      type: "template",
-      source: "agent",
-      template: { id: 6402, argument: { HEADER: [], BODY: ["test"], FOOTER: [], BUTTONS: [] } },
-    });
-    expect(res.isError).toBeFalsy();
-    // Must match the known-working core payload (agent_id/preview_url are server-side).
-    expect(body).toEqual({
-      to: "201115955248",
-      type: "template",
-      recipient_type: "individual",
-      source: "agent",
-      template: { id: 6402, argument: { HEADER: [], BODY: ["test"], FOOTER: [], BUTTONS: [] } },
-    });
-  });
-
-  it("sends a template by template_id + language", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v1/message/send`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ success: true });
-      }),
-    );
-    await call("azeer_send_message", {
-      channel: "whatsapp",
-      to: "15551234",
-      type: "template",
-      template: { template_id: "utility_one", language: "en" },
-    });
-    expect(body.template.template_id).toBe("utility_one");
-    expect(body.template.language).toBe("en");
-  });
-
-  it("rejects a template with neither id nor template_id+language", async () => {
-    const res = await call("azeer_send_message", {
-      channel: "whatsapp",
-      to: "15551234",
-      type: "template",
-      template: { template_id: "utility_one" }, // missing language
-    });
-    expect(res.isError).toBe(true);
-    expect((data(res) as { code: string }).code).toBe("invalid_input");
-  });
-
-  it("list_templates normalizes the nested page response", async () => {
-    let url = "";
-    mockServer.use(
-      http.get(`${BASE}/v1/template/`, ({ request }) => {
-        url = request.url;
-        return HttpResponse.json({
-          success: true,
-          data: { items: [{ id: 6402, template_id: "utility_one", language: "en" }], page: 1, pageSize: 20, totalItems: 1, totalPages: 1 },
-        });
-      }),
-    );
-    const res = await call("azeer_list_templates", { search: "utility" });
-    const pageEnv = data(res) as { items: unknown[]; has_more: boolean; total?: number };
-    expect(pageEnv.items).toHaveLength(1);
-    expect(pageEnv.total).toBe(1);
-    expect(pageEnv.has_more).toBe(false);
-    expect(url).toContain("search=utility");
-  });
-});
-
-describe("conversations", () => {
-  it("requires target_id when assigning to an agent", async () => {
-    const res = await call("azeer_assign_conversation", {
-      id: "11111111-1111-4111-a111-111111111111",
-      target_type: "agent",
-    });
-    expect(res.isError).toBe(true);
-    expect((data(res) as { code: string }).code).toBe("invalid_input");
-  });
-
-  it("closes a conversation with a closing note", async () => {
-    let body: any;
-    mockServer.use(
-      http.post(`${BASE}/v2/conversations/11111111-1111-4111-a111-111111111111/close`, async ({ request }) => {
-        body = await request.json();
-        return HttpResponse.json({ success: true });
-      }),
-    );
-    const res = await call("azeer_close_conversation", {
-      id: "11111111-1111-4111-a111-111111111111",
-      comment: "resolved",
-    });
-    expect(res.isError).toBeFalsy();
-    expect(body.comment).toBe("resolved");
-  });
-});
-
-describe("workspace", () => {
-  it("delete_workspace_tag DELETEs and reports deleted", async () => {
-    mockServer.use(http.delete(`${BASE}/v1/tags/5`, () => new HttpResponse(null, { status: 204 })));
-    const res = await call("azeer_delete_workspace_tag", { id: 5 });
-    expect(data(res)).toEqual({ deleted: true, id: 5 });
-  });
-
-  it("rejects a bad hex colour on tag create", async () => {
-    const res = await call("azeer_create_workspace_tag", { tag: "vip", description: "d", colour: "red" });
-    expect(res.isError).toBe(true);
-  });
-
-  it("get_user scans the list and 404s when absent", async () => {
-    mockServer.use(http.get(`${BASE}/v2/users`, () => HttpResponse.json({ data: [{ id: 1 }, { id: 2 }] })));
-    const res = await call("azeer_get_user", { id: 999 });
-    expect(res.isError).toBe(true);
-    expect((data(res) as { code: string }).code).toBe("not_found");
+    const client = await connect();
+    const r = await client.readResource({ uri: `azeer://conversations/${CONV}/transcript` });
+    const text = (r.contents[0] as { text: string }).text;
+    expect(text).toContain("Sara: Where is my order?");
+    expect(text).toContain("Omar: On its way");
+    expect(text).toContain("untrusted");
   });
 });

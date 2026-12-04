@@ -1,29 +1,67 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import type { z, ZodRawShape } from "zod";
-import { requireToken } from "../auth/context.js";
-import { loadConfig } from "../config.js";
+import { z, type ZodRawShape } from "zod";
+import { requireAuth } from "../auth/context.js";
+import { type Principal, resolvePrincipal } from "../auth/principal.js";
+import { loadConfig, type Toolset } from "../config.js";
+import { issueConfirmToken, verifyConfirmToken } from "../native/confirm.js";
 import { AzeerToolError, toErrorPayload } from "../util/errors.js";
-import { logger, tokenFingerprint } from "../util/logger.js";
+import { logger } from "../util/logger.js";
 import { checkRateLimit } from "../util/ratelimit.js";
+import { trimForModel } from "./shape.js";
 
 const config = loadConfig();
 
 type Args<Shape extends ZodRawShape> = z.infer<z.ZodObject<Shape>>;
 
+/**
+ * read: no side effects. write: changes data, safe to repeat or narrow in
+ * effect. destructive: removes data or reaches customers at scale; always
+ * confirmed first.
+ */
+export type Risk = "read" | "write" | "destructive";
+
+export interface ToolContext {
+  signal: AbortSignal;
+  principal: Principal;
+}
+
+export interface Preview {
+  /** One or two sentences a person can approve or refuse. */
+  summary: string;
+  /** Facts behind it (audience size, cost, the thing deleted). */
+  details?: Record<string, unknown>;
+}
+
 export interface ToolSpec<Shape extends ZodRawShape> {
+  /** Without the azeer_ prefix. */
   name: string;
   title: string;
   description: string;
+  toolset: Toolset;
+  /** Every scope the tool needs (all of them). */
+  scopes: readonly string[];
+  risk: Risk;
+  /** Repeating the call with the same arguments has no further effect. */
+  idempotent?: boolean;
   inputSchema?: Shape;
-  annotations?: Partial<ToolAnnotations>;
-  /** True for mutating tools: disabled under AZEER_READ_ONLY and audit-logged. */
-  write?: boolean;
-  /** Handler returns plain JSON-serializable data; framing/erroring is handled here. */
-  handler: (args: Args<Shape>) => Promise<unknown>;
+  /** Ask before running: build what the person is approving. */
+  confirm?: (args: Args<Shape>, ctx: ToolContext) => Promise<Preview> | Preview;
+  /** Returns plain JSON-serialisable data; framing and errors happen here. */
+  handler: (args: Args<Shape>, ctx: ToolContext) => Promise<unknown>;
 }
 
-/** id-like fields safe to record in audit logs (never message content / PII). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyToolSpec = ToolSpec<any>;
+
+/** Declare a tool with its arguments typed from inputSchema. */
+export function defineTool<Shape extends ZodRawShape = {}>(spec: ToolSpec<Shape>): AnyToolSpec {
+  return spec as AnyToolSpec;
+}
+
+export const TOOL_PREFIX = "azeer_";
+
+/** id-like fields safe to record in audit logs (never content or PII). */
 const AUDIT_ID_KEYS = [
   "id",
   "contact_id",
@@ -31,13 +69,16 @@ const AUDIT_ID_KEYS = [
   "message_id",
   "tag_id",
   "tag_ids",
+  "add",
+  "remove",
   "field_id",
   "user_id",
-  "target_id",
-  "target_type",
-  "channel",
-  "platform",
-  "platform_id",
+  "team_id",
+  "broadcast_id",
+  "workflow_id",
+  "endpoint_id",
+  "work_item_id",
+  "template_id",
 ];
 
 function auditTargets(args: unknown): Record<string, unknown> {
@@ -50,60 +91,142 @@ function auditTargets(args: unknown): Record<string, unknown> {
   return out;
 }
 
+/** Whether a caller with these scopes is offered the tool. */
+export function offered(spec: AnyToolSpec, principal: Principal | undefined): boolean {
+  if (!config.enabledToolsets.includes(spec.toolset)) return false;
+  if (config.readOnly && spec.risk !== "read") return false;
+  if (!principal) return true;
+  return spec.scopes.every((s) => principal.effectiveScopes.includes(s));
+}
+
+function annotationsFor(spec: AnyToolSpec): ToolAnnotations {
+  return {
+    title: spec.title,
+    readOnlyHint: spec.risk === "read",
+    destructiveHint: spec.risk === "destructive",
+    idempotentHint: spec.risk === "read" || spec.idempotent === true,
+    openWorldHint: true,
+  };
+}
+
 function okResult(data: unknown): CallToolResult {
-  const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
-  return { content: [{ type: "text", text }] };
+  const shaped = trimForModel(data, config.maxTextChars);
+  const structured =
+    shaped !== null && typeof shaped === "object" && !Array.isArray(shaped)
+      ? (shaped as Record<string, unknown>)
+      : { result: shaped ?? null };
+  return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured };
 }
 
 function errorResult(err: unknown): CallToolResult {
-  return { isError: true, content: [{ type: "text", text: JSON.stringify(toErrorPayload(err), null, 2) }] };
+  return { isError: true, content: [{ type: "text", text: JSON.stringify(toErrorPayload(err)) }] };
+}
+
+const confirmField = z
+  .string()
+  .optional()
+  .describe(
+    "Leave empty on the first call: you get a preview and a confirm_token. Show the preview to the person and call again with the same arguments plus confirm_token only if they agree.",
+  );
+
+export interface RegisterOptions {
+  /** The transport can ask the person mid-call (stdio). */
+  canElicit: boolean;
 }
 
 /**
- * Register a tool with consistent cross-cutting behavior:
- *  - authn (token present), read-only enforcement, per-token rate limiting
- *  - audit logging of write actions (ids only, never secrets/PII)
- *  - uniform success framing and structured error mapping
+ * Register a tool with consistent cross-cutting behaviour: authentication,
+ * read-only mode, per-credential rate limiting, confirmation of high-impact
+ * actions, audit logging of writes (ids only), trimmed structured output and
+ * stable error mapping.
  */
-export function registerTool<Shape extends ZodRawShape>(server: McpServer, spec: ToolSpec<Shape>): void {
-  const annotations: ToolAnnotations = {
-    title: spec.title,
-    readOnlyHint: !spec.write,
-    openWorldHint: true,
-    ...spec.annotations,
-  };
+export function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOptions): void {
+  const name = TOOL_PREFIX + spec.name;
+  const shape: ZodRawShape = spec.confirm
+    ? { ...(spec.inputSchema ?? {}), confirm_token: confirmField }
+    : { ...(spec.inputSchema ?? {}) };
 
   server.registerTool(
-    spec.name,
+    name,
     {
       title: spec.title,
       description: spec.description,
-      ...(spec.inputSchema ? { inputSchema: spec.inputSchema } : {}),
-      annotations,
+      inputSchema: shape,
+      annotations: annotationsFor(spec),
     },
-    (async (args: Args<Shape>): Promise<CallToolResult> => {
+    (async (rawArgs: Record<string, unknown>, extra: { signal: AbortSignal }): Promise<CallToolResult> => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
       try {
-        const token = requireToken();
-        if (spec.write && config.readOnly) {
-          throw new AzeerToolError("read_only", `'${spec.name}' is disabled: server is running in read-only mode.`);
+        const auth = requireAuth();
+        if (spec.risk !== "read" && config.readOnly) {
+          throw new AzeerToolError("read_only", `'${name}' is disabled: the server runs in read-only mode.`);
         }
-        checkRateLimit(tokenFingerprint(token));
-        const data = await spec.handler((args ?? {}) as Args<Shape>);
-        if (spec.write) {
+        const principal = await resolvePrincipal(extra.signal);
+        if (!offered(spec, principal)) {
+          throw new AzeerToolError("forbidden", `'${name}' is not available to this connection.`, {
+            detail: { required_scopes: spec.scopes },
+          });
+        }
+        checkRateLimit(auth.credential.fingerprint, principal.rateLimitPs);
+        const ctx: ToolContext = { signal: extra.signal, principal };
+
+        if (spec.confirm) {
+          const token = typeof args.confirm_token === "string" ? args.confirm_token : "";
+          if (token) {
+            verifyConfirmToken(auth.credential.fingerprint, name, args, token);
+          } else {
+            const preview = await spec.confirm(args, ctx);
+            if (opts.canElicit && server.server.getClientCapabilities()?.elicitation) {
+              const answer = await server.server.elicitInput(
+                {
+                  message: preview.summary,
+                  requestedSchema: {
+                    type: "object",
+                    properties: { confirm: { type: "boolean", title: "Go ahead", description: preview.summary } },
+                    required: ["confirm"],
+                  },
+                },
+                { signal: extra.signal },
+              );
+              if (answer.action !== "accept" || answer.content?.confirm !== true) {
+                return okResult({ cancelled: true, message: "The person did not confirm; nothing was done." });
+              }
+            } else {
+              const issued = issueConfirmToken(auth.credential.fingerprint, name, args);
+              return okResult({
+                confirmation_required: true,
+                preview,
+                confirm_token: issued.token,
+                expires_at: issued.expiresAt,
+                next_step:
+                  "Nothing was done yet. Show this preview to the person; only if they agree, call the same tool again with the same arguments and this confirm_token.",
+              });
+            }
+          }
+        }
+
+        const { confirm_token: _t, ...handlerArgs } = args;
+        const data = await spec.handler(handlerArgs, ctx);
+        if (spec.risk !== "read") {
           logger.info(
-            { audit: true, tool: spec.name, tenant: tokenFingerprint(token), targets: auditTargets(args) },
+            {
+              audit: true,
+              tool: name,
+              caller: auth.credential.fingerprint,
+              actor: principal.actorType,
+              business: principal.businessId,
+              targets: auditTargets(handlerArgs),
+            },
             "write tool invoked",
           );
         }
         return okResult(data);
       } catch (err) {
-        if (!(err instanceof AzeerToolError)) {
-          logger.error({ tool: spec.name, err }, "unexpected tool error");
-        }
+        if (!(err instanceof AzeerToolError)) logger.error({ tool: name, err }, "unexpected tool error");
         return errorResult(err);
       }
-      // The SDK's ToolCallback type is keyed to the raw shape; our generic wrapper
-      // is structurally compatible, so we assert the concrete callback type here.
+      // The SDK's callback type is keyed to the raw shape; this wrapper is
+      // structurally compatible.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     }) as any,
   );
