@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { instrumentServer } from "./analytics.js";
 import { registerBroadcastTools } from "./tools/broadcasts.js";
 import { registerCommentTools } from "./tools/comments.js";
 import { registerContactTools } from "./tools/contacts.js";
@@ -36,5 +37,6 @@ export function createServer(): McpServer {
   registerCommentTools(server);
   registerBroadcastTools(server);
 
+  instrumentServer(server);
   return server;
 }

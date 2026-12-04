@@ -33,6 +33,15 @@ const ConfigSchema = z.object({
   rateLimitRps: z.coerce.number().int().positive().default(10),
   readOnly: boolish.default(false),
   auditHashSalt: z.string().default(""),
+  /** PostHog MCP analytics. Disabled unless a project token is set. */
+  posthogProjectToken: z.string().min(1).optional(),
+  posthogHost: z
+    .string()
+    .url()
+    .transform((u) => u.replace(/\/+$/, ""))
+    .default("https://us.i.posthog.com"),
+  /** Send raw tool arguments/results to PostHog. Off by default: they can carry contact PII. */
+  posthogCapturePayloads: boolish.default(false),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -52,6 +61,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rateLimitRps: env.RATE_LIMIT_RPS,
     readOnly: env.AZEER_READ_ONLY,
     auditHashSalt: env.AUDIT_HASH_SALT,
+    posthogProjectToken: env.POSTHOG_PROJECT_TOKEN || undefined,
+    posthogHost: env.POSTHOG_HOST || undefined,
+    posthogCapturePayloads: env.POSTHOG_CAPTURE_PAYLOADS,
   });
 
   if (!parsed.success) {
