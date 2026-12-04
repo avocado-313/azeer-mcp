@@ -5,39 +5,45 @@ import { loadConfig } from "../config.js";
 /**
  * Structured logger. Secrets must never reach the logs, so we both:
  *  - redact known sensitive paths, and
- *  - only ever log a salted *hash* of a token (via tokenFingerprint), never the token itself.
+ *  - only ever log a salted *hash* of a credential (fingerprint), never the
+ *    credential itself.
  *
- * For stdio transport we write logs to stderr; stdout is reserved exclusively
- * for the JSON-RPC stream and must not be polluted.
+ * Logs go to stderr: for stdio, stdout is the JSON-RPC stream.
  */
 const config = loadConfig();
 
-export const logger = pino({
-  level: config.logLevel,
-  redact: {
-    paths: [
-      "token",
-      "apiKey",
-      "api_key",
-      "authorization",
-      "headers.authorization",
-      "*.authorization",
-      "req.headers.authorization",
-      "password",
-      "*.password",
-    ],
-    censor: "[REDACTED]",
+export const logger = pino(
+  {
+    level: config.logLevel,
+    redact: {
+      paths: [
+        "token",
+        "apiKey",
+        "api_key",
+        "secret",
+        "authorization",
+        "x-api-key",
+        "headers.authorization",
+        'headers["x-api-key"]',
+        "*.authorization",
+        '*["x-api-key"]',
+        "req.headers.authorization",
+        'req.headers["x-api-key"]',
+        "password",
+        "*.password",
+        "subject_token",
+        "client_secret",
+      ],
+      censor: "[REDACTED]",
+    },
   },
-}, destination(2)); // fd 2 = stderr (stdout is reserved for the stdio JSON-RPC stream)
+  destination(2),
+);
 
 /**
- * Derive a stable, non-reversible fingerprint of a token for audit logs so we
- * can correlate actions to a tenant without ever storing the credential.
+ * A stable, non-reversible fingerprint of a credential, to correlate actions
+ * to a caller without ever storing the credential.
  */
-export function tokenFingerprint(token: string): string {
-  return createHash("sha256")
-    .update(config.auditHashSalt)
-    .update(token)
-    .digest("hex")
-    .slice(0, 16);
+export function fingerprint(secret: string): string {
+  return createHash("sha256").update(config.auditHashSalt).update(secret).digest("hex").slice(0, 16);
 }

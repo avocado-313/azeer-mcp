@@ -9,7 +9,7 @@ export default defineConfig({
     env: {
       MCP_TRANSPORT: "stdio",
       AZEER_API_BASE_URL: "http://azeer.test",
-      AZEER_API_KEY: "test-key",
+      AZEER_API_KEY: "azr_live_testkey0000000000000000",
       RATE_LIMIT_RPS: "100000",
       AUDIT_HASH_SALT: "test-salt",
       LOG_LEVEL: "silent",

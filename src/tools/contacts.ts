@@ -1,187 +1,281 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { azeerRequest } from "../azeer/client.js";
-import { PLATFORMS } from "../azeer/enums.js";
-import { clampLimit, normalizeV1 } from "../azeer/pagination.js";
-import { customFieldValue, limitField, pageField } from "../schemas/common.js";
+import { azeerRequest, list, seg, single } from "../azeer/client.js";
 import { AzeerToolError } from "../util/errors.js";
-import { registerTool } from "./registry.js";
+import { cursorArg, cursorList, defined, intId, limitArg, pick } from "./common.js";
+import { pageFromCursor, pageOf } from "./shape.js";
+import { type AnyToolSpec, defineTool } from "./registry.js";
 
-interface ListContactItem {
-  id: number;
-  platform_id?: string;
-  platform?: string;
-  [k: string]: unknown;
+/**
+ * Contacts: find, read, create, update, tag, block. Names, emails and field
+ * values are customer data; the server instructions tell the model to treat
+ * them as untrusted text.
+ */
+
+const contactId = intId("contact");
+
+const PLATFORMS = ["whatsapp", "instagram", "telegram", "facebook", "phone", "sms", "rcs", "tiktok", "web"] as const;
+
+const fieldValues = z
+  .array(
+    z.object({
+      field_key: z.string().min(1).max(100).describe("The custom field's key (azeer_list_custom_fields)."),
+      value: z
+        .string()
+        .max(5000)
+        .describe('The value as text. "" clears it. checkbox: "true"/"false"; date: YYYY-MM-DD; multiselect: ["A","B"].'),
+    }),
+  )
+  .max(100);
+
+const wireFields = (f: z.infer<typeof fieldValues> | undefined) => f?.map((x) => ({ field_id: x.field_key, value: x.value }));
+
+const ROW_FIELDS = ["id", "name", "platform_id", "email", "channel", "source", "status", "created_at", "tags", "conversation", "fields"];
+
+function contactOut(c: Record<string, unknown>): Record<string, unknown> {
+  const out = pick(c, [
+    "id",
+    "name",
+    "display_name",
+    "platform",
+    "platform_id",
+    "email",
+    "country",
+    "channel_id",
+    "channel_name",
+    "conversation_id",
+    "source",
+    "is_archived",
+    "is_blocked",
+    "block_reason",
+    "wa_opted_out",
+    "created_at",
+    "updated_at",
+    "created",
+  ]);
+  if (Array.isArray(c.tags)) out.tags = (c.tags as Record<string, unknown>[]).map((t) => ({ id: t.id, name: t.tag }));
+  if (Array.isArray(c.custom_fields)) {
+    out.custom_fields = (c.custom_fields as Record<string, unknown>[]).map((f) => ({
+      field_key: f.field_id,
+      name: f.name,
+      type: f.type,
+      value: f.value,
+    }));
+  }
+  return out;
 }
 
-/** Look up a single contact by external platform id + channel (for upsert). */
-async function findContactByPlatformId(platformId: string, platform: string): Promise<ListContactItem | undefined> {
-  const env = await azeerRequest<{ data?: ListContactItem[] }>("/v1/contact/", {
-    query: { search: platformId, platform, page: 1, limit: 50 },
-  });
-  return (env.data ?? []).find((c) => c.platform_id === platformId && (!c.platform || c.platform === platform));
-}
+const searchContacts = defineTool({
+  name: "search_contacts",
+  title: "Search contacts",
+  description:
+    "Find contacts by name, phone, email or username, optionally within a segment, tag or conversation state. Returns tags and the open conversation for each.",
+  toolset: "contacts",
+  scopes: ["contacts:read"],
+  risk: "read",
+  inputSchema: {
+    search: z.string().max(200).optional().describe("Name, phone number, email or username."),
+    tag_ids: z.array(z.number().int().positive()).max(50).optional().describe("Only contacts with any of these tags."),
+    segment_id: z.string().uuid().optional().describe("Only contacts in this segment."),
+    conversation_status: z.enum(["unassigned", "assigned", "closed", "none"]).optional(),
+    assignee_id: z.union([z.number().int().positive(), z.literal("none")]).optional().describe('An agent id, or "none".'),
+    status: z
+      .enum(["active", "archived", "blocked"])
+      .optional()
+      .describe("Default: active contacts only."),
+    cursor: cursorArg,
+    limit: limitArg(100, 25),
+  },
+  handler: async (a, { signal }) => {
+    const page = pageFromCursor("contacts", a.cursor);
+    const limit = a.limit ?? 25;
+    const body = defined({
+      search: a.search,
+      segment_id: a.segment_id,
+      conversation_status: a.conversation_status,
+      assignee_id: a.assignee_id,
+      is_archived: a.status === "archived" ? true : undefined,
+      is_blocked: a.status === "blocked" ? true : undefined,
+      rules: a.tag_ids?.length
+        ? { match: "AND", rules: [{ field_type: "basic", field: "tags", operator: "any_of", values: a.tag_ids.map(String) }] }
+        : undefined,
+      include: ["tags", "conversation"],
+      page,
+      limit,
+    });
+    const { items, meta } = await list<Record<string, unknown>>("/v2/contacts", { method: "POST", body, idempotent: true, signal });
+    const p = pageOf("contacts", items, meta, page, limit);
+    return {
+      ...p,
+      items: p.items.map((r) => {
+        const out = pick(r, ROW_FIELDS);
+        if (Array.isArray(r.tags)) out.tags = (r.tags as Record<string, unknown>[]).map((t) => ({ id: t.id, name: t.tag }));
+        return out;
+      }),
+    };
+  },
+});
 
-export function registerContactTools(server: McpServer): void {
-  registerTool(server, {
-    name: "azeer_get_contact",
-    title: "Get contact",
-    description: "Fetch a single contact by its internal numeric id, including profile, tags, and custom fields.",
-    inputSchema: { id: z.number().int().positive().describe("Internal contact id.") },
-    handler: async ({ id }) => azeerRequest(`/v1/contacts/${id}`),
-  });
+const getContact = defineTool({
+  name: "get_contact",
+  title: "Get a contact",
+  description: "One contact with tags, custom field values, opt-out and block state, and its conversation id.",
+  toolset: "contacts",
+  scopes: ["contacts:read"],
+  risk: "read",
+  inputSchema: { contact_id: contactId },
+  handler: async (a, { signal }) =>
+    contactOut(await single(`/v2/contacts/${seg(a.contact_id)}`, { query: { include: "tags,custom_fields" }, signal })),
+});
 
-  registerTool(server, {
-    name: "azeer_list_contacts",
-    title: "List contacts",
-    description:
-      "List/search contacts in the workspace with filters and pagination. Returns a normalized page envelope.",
-    inputSchema: {
-      search: z.string().optional().describe("Free-text search over name/identifier."),
-      platform: z
-        .array(z.enum(PLATFORMS))
-        .optional()
-        .describe("Filter by one or more channels (default whatsapp)."),
-      tags: z.array(z.string()).optional().describe("Filter by tag names (matches any)."),
-      archived: z.boolean().optional().describe("Include archived contacts."),
-      start_date: z.string().datetime().optional().describe("RFC3339 lower bound on created_at."),
-      end_date: z.string().datetime().optional().describe("RFC3339 upper bound on created_at."),
-      page: pageField,
-      limit: limitField,
-    },
-    handler: async ({ search, platform, tags, archived, start_date, end_date, page, limit }) => {
-      const lim = clampLimit(limit);
-      const env = await azeerRequest<{ data?: unknown[]; meta?: Record<string, number> }>("/v1/contact/", {
-        query: {
-          search,
-          platform: platform?.join(","),
-          tags: tags?.join(","),
-          archived,
-          start_date,
-          end_date,
-          page,
-          limit: lim,
-        },
-      });
-      return normalizeV1(env, page, lim);
-    },
-  });
-
-  registerTool(server, {
-    name: "azeer_create_contact",
-    title: "Create contact",
-    description: "Create a new contact on a channel. Use azeer_upsert_contact if it may already exist.",
-    write: true,
-    annotations: { idempotentHint: false },
-    inputSchema: {
-      display_name: z.string().min(1).max(512).describe("Display name."),
-      platform_id: z.string().min(1).describe("External channel identifier (e.g. WhatsApp phone number)."),
-      platform: z.enum(PLATFORMS).describe("Channel the platform_id belongs to."),
-      email: z.string().email().optional(),
-      image: z.string().url().optional().describe("Avatar image URL."),
-      fields: z.array(customFieldValue).optional().describe("Initial custom field values."),
-    },
-    handler: async (args) => azeerRequest("/v1/contacts/", { method: "POST", body: args }),
-  });
-
-  registerTool(server, {
-    name: "azeer_update_contact",
-    title: "Update contact",
-    description: "Update an existing contact's profile fields by internal id. Only provided fields change.",
-    write: true,
-    annotations: { idempotentHint: true },
-    inputSchema: {
-      id: z.number().int().positive().describe("Internal contact id."),
-      display_name: z.string().min(1).max(512).optional(),
-      email: z.string().email().optional(),
-      image: z.string().url().optional(),
-      fields: z.array(customFieldValue).optional(),
-    },
-    handler: async ({ id, ...body }) => azeerRequest(`/v1/contacts/${id}`, { method: "PATCH", body }),
-  });
-
-  registerTool(server, {
-    name: "azeer_upsert_contact",
-    title: "Upsert contact",
-    description:
-      "Idempotently create-or-update a contact, matched by platform_id + platform. Updates the existing contact if " +
-      "found, otherwise creates it. Safe to call repeatedly.",
-    write: true,
-    annotations: { idempotentHint: true },
-    inputSchema: {
-      platform_id: z.string().min(1).describe("External channel identifier used as the match key."),
-      platform: z.enum(PLATFORMS).describe("Channel the platform_id belongs to (match key)."),
-      display_name: z.string().min(1).max(512).describe("Display name (required for create, updates if changed)."),
-      email: z.string().email().optional(),
-      image: z.string().url().optional(),
-      fields: z.array(customFieldValue).optional(),
-    },
-    handler: async ({ platform_id, platform, display_name, email, image, fields }) => {
-      const existing = await findContactByPlatformId(platform_id, platform);
-      if (existing) {
-        const updated = await azeerRequest(`/v1/contacts/${existing.id}`, {
-          method: "PATCH",
-          body: { display_name, email, image, fields },
-        });
-        return { action: "updated", id: existing.id, contact: updated };
-      }
-      const created = await azeerRequest("/v1/contacts/", {
+const createContact = defineTool({
+  name: "create_contact",
+  title: "Create a contact",
+  description:
+    "Find or create a contact by platform and number/username. If it already exists it is returned unchanged (created: false); use azeer_update_contact to change it. Always returns the conversation id.",
+  toolset: "contacts",
+  scopes: ["contacts:write"],
+  risk: "write",
+  idempotent: true,
+  inputSchema: {
+    name: z.string().trim().min(1).max(512),
+    platform: z.enum(PLATFORMS).default("whatsapp"),
+    platform_id: z.string().min(1).max(200).describe("WhatsApp/phone: the number in international format. Others: the platform's user id."),
+    email: z.string().email().optional(),
+    custom_fields: fieldValues.optional(),
+  },
+  handler: async (a, { signal }) =>
+    contactOut(
+      await single("/v2/contacts/single", {
         method: "POST",
-        body: { display_name, platform_id, platform, email, image, fields },
-      });
-      return { action: "created", contact: created };
-    },
-  });
+        idempotent: true,
+        body: defined({
+          display_name: a.name,
+          platform: a.platform,
+          platform_id: a.platform_id,
+          email: a.email,
+          fields: wireFields(a.custom_fields),
+        }),
+        signal,
+      }),
+    ),
+});
 
-  const tagTargetSchema = {
-    contact_id: z.number().int().positive().optional().describe("Internal contact id (provide this or platform_id)."),
-    platform_id: z.string().optional().describe("External channel identifier (provide this or contact_id)."),
-    tag_ids: z.array(z.number().int().positive()).min(1).max(50).describe("Workspace tag ids (see azeer_list_workspace_tags)."),
-  };
+const updateContact = defineTool({
+  name: "update_contact",
+  title: "Update a contact",
+  description: "Change a contact's name or email, or set custom field values (only the fields given change).",
+  toolset: "contacts",
+  scopes: ["contacts:write"],
+  risk: "write",
+  idempotent: true,
+  inputSchema: {
+    contact_id: contactId,
+    name: z.string().trim().min(1).max(512).optional(),
+    email: z.string().email().optional(),
+    custom_fields: fieldValues.optional(),
+  },
+  handler: async (a, { signal }) => {
+    const body = defined({ display_name: a.name, email: a.email, fields: wireFields(a.custom_fields) });
+    if (Object.keys(body).length === 0) throw new AzeerToolError("invalid_input", "Nothing to change.");
+    await azeerRequest(`/v2/contacts/${seg(a.contact_id)}`, { method: "PATCH", body, idempotent: true, signal });
+    return { updated: true, contact_id: a.contact_id, changed: Object.keys(body) };
+  },
+});
 
-  const requireTagTarget = (contactId?: number, platformId?: string) => {
-    if (contactId === undefined && !platformId) {
-      throw new AzeerToolError("invalid_input", "Provide either contact_id or platform_id to identify the contact.");
-    }
-  };
+const tagContact = defineTool({
+  name: "tag_contact",
+  title: "Add or remove tags",
+  description: "Add and/or remove tags on a contact in one step. Other tags stay as they are. Returns what actually changed.",
+  toolset: "contacts",
+  scopes: ["contacts:write"],
+  risk: "write",
+  idempotent: true,
+  inputSchema: {
+    contact_id: contactId,
+    add: z.array(z.number().int().positive()).max(100).optional().describe("Tag ids to add (azeer_list_tags)."),
+    remove: z.array(z.number().int().positive()).max(100).optional().describe("Tag ids to remove."),
+  },
+  handler: async (a, { signal }) => {
+    if (!a.add?.length && !a.remove?.length) throw new AzeerToolError("invalid_input", "Give tag ids to add or remove.");
+    return single(`/v2/contacts/${seg(a.contact_id)}/tags`, {
+      method: "POST",
+      body: defined({ add: a.add, remove: a.remove }),
+      idempotent: true,
+      signal,
+    });
+  },
+});
 
-  registerTool(server, {
-    name: "azeer_add_contact_tags",
-    title: "Add contact tags",
-    description: "Attach one or more workspace tags to a contact.",
-    write: true,
-    annotations: { idempotentHint: true },
-    inputSchema: tagTargetSchema,
-    handler: async ({ contact_id, platform_id, tag_ids }) => {
-      requireTagTarget(contact_id, platform_id);
-      return azeerRequest("/v1/contact/tags", { method: "POST", body: { contact_id, platform_id, tag_ids } });
-    },
-  });
+const blockContact = defineTool({
+  name: "block_contact",
+  title: "Block a contact",
+  description: "Block a contact: their messages stop reaching the inbox and nothing can be sent to them. Asks for confirmation.",
+  toolset: "contacts",
+  scopes: ["contacts:write", "contacts:read"],
+  risk: "destructive",
+  inputSchema: { contact_id: contactId, reason: z.string().max(500).optional() },
+  confirm: async (a, { signal }) => {
+    const c = await single<Record<string, unknown>>(`/v2/contacts/${seg(a.contact_id)}`, { signal });
+    return {
+      summary: `Block ${String(c.display_name || c.name || "this contact")} (${String(c.platform)} ${String(c.platform_id)})? They can be unblocked later.`,
+      details: pick(c, ["id", "name", "display_name", "platform", "platform_id"]),
+    };
+  },
+  handler: async (a, { signal }) => {
+    await azeerRequest(`/v2/contacts/${seg(a.contact_id)}/block`, { method: "POST", body: defined({ reason: a.reason }), signal });
+    return { blocked: true, contact_id: a.contact_id };
+  },
+});
 
-  registerTool(server, {
-    name: "azeer_remove_contact_tags",
-    title: "Remove contact tags",
-    description: "Detach one or more workspace tags from a contact.",
-    write: true,
-    annotations: { idempotentHint: true },
-    inputSchema: tagTargetSchema,
-    handler: async ({ contact_id, platform_id, tag_ids }) => {
-      requireTagTarget(contact_id, platform_id);
-      return azeerRequest("/v1/contact/tags", { method: "DELETE", body: { contact_id, platform_id, tag_ids } });
-    },
-  });
+const unblockContact = defineTool({
+  name: "unblock_contact",
+  title: "Unblock a contact",
+  description: "Unblock a contact so their messages reach the inbox again and messages can be sent to them.",
+  toolset: "contacts",
+  scopes: ["contacts:write"],
+  risk: "write",
+  idempotent: true,
+  inputSchema: { contact_id: contactId },
+  handler: async (a, { signal }) => {
+    await azeerRequest(`/v2/contacts/${seg(a.contact_id)}/block`, { method: "DELETE", idempotent: true, signal });
+    return { blocked: false, contact_id: a.contact_id };
+  },
+});
 
-  registerTool(server, {
-    name: "azeer_set_contact_custom_fields",
-    title: "Set contact custom fields",
-    description: "Upsert custom field values on a contact. Only the provided fields change.",
-    write: true,
-    annotations: { idempotentHint: true },
-    inputSchema: {
-      id: z.number().int().positive().describe("Internal contact id."),
-      fields: z.array(customFieldValue).min(1).describe("Custom field values to set."),
-    },
-    handler: async ({ id, fields }) =>
-      azeerRequest(`/v1/contacts/${id}/custom-fields`, { method: "PATCH", body: { fields } }),
-  });
-}
+const contactHistory = defineTool({
+  name: "get_contact_history",
+  title: "Contact timeline",
+  description: "A contact's conversation events, newest first: assignments, closes (with reason), reopens, tags and handovers.",
+  toolset: "contacts",
+  scopes: ["contacts:read"],
+  risk: "read",
+  inputSchema: { contact_id: contactId, cursor: cursorArg, limit: limitArg(100, 30) },
+  handler: async (a, { signal }) => {
+    const page = await cursorList<Record<string, unknown>>(
+      `contact-history-${a.contact_id}`,
+      `/v2/contacts/${seg(a.contact_id)}/history`,
+      a,
+      30,
+      {},
+      signal,
+    );
+    return {
+      ...page,
+      items: page.items.map((e) => ({
+        ...pick(e, ["event", "text", "close_reason", "created_at"]),
+        agent: e.agent ? pick(e.agent as Record<string, unknown>, ["id", "name"]) : undefined,
+      })),
+    };
+  },
+});
+
+export const CONTACT_TOOLS: AnyToolSpec[] = [
+  searchContacts,
+  getContact,
+  createContact,
+  updateContact,
+  tagContact,
+  blockContact,
+  unblockContact,
+  contactHistory,
+];
