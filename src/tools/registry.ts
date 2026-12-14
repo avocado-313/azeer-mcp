@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { type CallToolResult, ListToolsRequestSchema, type Tool, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod";
 import { requireAuth } from "../auth/context.js";
 import { type Principal, resolvePrincipal } from "../auth/principal.js";
@@ -8,6 +8,7 @@ import { issueConfirmToken, verifyConfirmToken } from "../native/confirm.js";
 import { AzeerToolError, toErrorPayload } from "../util/errors.js";
 import { logger } from "../util/logger.js";
 import { checkRateLimit } from "../util/ratelimit.js";
+import { advertisedInputSchema } from "./schema.js";
 import { trimForModel } from "./shape.js";
 
 const config = loadConfig();
@@ -109,13 +110,16 @@ function annotationsFor(spec: AnyToolSpec): ToolAnnotations {
   };
 }
 
+/**
+ * A successful result: the shaped data, always a JSON object, as one text
+ * block. There is no structuredContent: no tool declares an outputSchema, so
+ * it would repeat the same JSON, and clients that pass the whole result to the
+ * model would pay for it twice.
+ */
 function okResult(data: unknown): CallToolResult {
   const shaped = trimForModel(data, config.maxTextChars);
-  const structured =
-    shaped !== null && typeof shaped === "object" && !Array.isArray(shaped)
-      ? (shaped as Record<string, unknown>)
-      : { result: shaped ?? null };
-  return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured };
+  const body = shaped !== null && typeof shaped === "object" && !Array.isArray(shaped) ? shaped : { result: shaped ?? null };
+  return { content: [{ type: "text", text: JSON.stringify(body) }] };
 }
 
 function errorResult(err: unknown): CallToolResult {
@@ -134,24 +138,66 @@ export interface RegisterOptions {
   canElicit: boolean;
 }
 
+/** The arguments a tool accepts: its own, plus confirm_token when it asks first. */
+function inputShape(spec: AnyToolSpec): ZodRawShape {
+  return spec.confirm ? { ...(spec.inputSchema ?? {}), confirm_token: confirmField } : { ...(spec.inputSchema ?? {}) };
+}
+
+const definitions = new WeakMap<AnyToolSpec, Tool>();
+
+/**
+ * How tools/list describes a tool, with the compact input schema (see
+ * schema.ts). Specs never change, and the stateless HTTP transport builds a
+ * server per request, so each definition is built once per process.
+ */
+function toolDefinition(spec: AnyToolSpec): Tool {
+  let definition = definitions.get(spec);
+  if (!definition) {
+    definition = {
+      name: TOOL_PREFIX + spec.name,
+      title: spec.title,
+      description: spec.description,
+      inputSchema: advertisedInputSchema(inputShape(spec)) as Tool["inputSchema"],
+      annotations: annotationsFor(spec),
+      // What McpServer declares for a tool registered without task support.
+      execution: { taskSupport: "forbidden" },
+    };
+    definitions.set(spec, definition);
+  }
+  return definition;
+}
+
+/**
+ * Register the tools a connection may use and answer tools/list for them.
+ *
+ * McpServer would list each tool with its Zod shape converted verbatim; this
+ * listing advertises the same tools with the compact schema instead, while
+ * McpServer still validates every call against the full Zod shape. Install it
+ * before anything that wraps request handlers (analytics), so they wrap this
+ * one. Each listing gets its own copy, so nothing that handles the response
+ * can change the cached definitions.
+ */
+export function registerTools(server: McpServer, specs: readonly AnyToolSpec[], opts: RegisterOptions): void {
+  for (const spec of specs) registerTool(server, spec, opts);
+  server.server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: specs.map((spec) => structuredClone(toolDefinition(spec))),
+  }));
+}
+
 /**
  * Register a tool with consistent cross-cutting behaviour: authentication,
  * read-only mode, per-credential rate limiting, confirmation of high-impact
- * actions, audit logging of writes (ids only), trimmed structured output and
- * stable error mapping.
+ * actions, audit logging of writes (ids only), trimmed JSON output and stable
+ * error mapping.
  */
-export function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOptions): void {
+function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOptions): void {
   const name = TOOL_PREFIX + spec.name;
-  const shape: ZodRawShape = spec.confirm
-    ? { ...(spec.inputSchema ?? {}), confirm_token: confirmField }
-    : { ...(spec.inputSchema ?? {}) };
-
   server.registerTool(
     name,
     {
       title: spec.title,
       description: spec.description,
-      inputSchema: shape,
+      inputSchema: inputShape(spec),
       annotations: annotationsFor(spec),
     },
     (async (rawArgs: Record<string, unknown>, extra: { signal: AbortSignal }): Promise<CallToolResult> => {

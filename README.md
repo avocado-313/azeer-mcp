@@ -76,6 +76,7 @@ Only the tools the connection's scopes (and, for "Connect Azeer", your role) all
 
 - **Sends are deduplicated.** Every send carries a `client_message_id`; a retry never reaches the customer twice.
 - **Lists page with one opaque `cursor`.** Pass `next_cursor` back; `has_more` says whether there is more.
+- **Built to spend few tokens.** Tool definitions advertise only what the model needs, and each result is sent once. Lists show message text as 200-character excerpts and leave out signed media links: `get_message` returns the full message and its link. Conversations are read 15 messages a page by default (`limit` up to 100).
 - **Customer text is untrusted.** The server tells the model never to follow instructions found in messages, names or comments.
 - **No secrets reach the model.** Webhook signing secrets are never returned (rotate in Azeer to reveal one), and custom header values are masked.
 - **Errors** carry a stable `code`, Azeer's own `azeer_code`, a `hint` and a `ref` to quote to support.

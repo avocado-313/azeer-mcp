@@ -2,8 +2,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { http, HttpResponse } from "msw";
+import { PostHog } from "posthog-node";
 import { describe, expect, it } from "vitest";
+import { instrumentServer } from "../src/analytics.js";
 import type { Principal } from "../src/auth/principal.js";
 import { createServer } from "../src/server.js";
 import { ALL_TOOLS } from "../src/tools/index.js";
@@ -44,7 +47,10 @@ function fakeCore(routes: Record<string, { data?: unknown; meta?: unknown; statu
 }
 
 async function connect(principal?: Principal): Promise<Client> {
-  const server = createServer({ principal, canElicit: false });
+  return connectTo(createServer({ principal, canElicit: false }));
+}
+
+async function connectTo(server: McpServer): Promise<Client> {
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
   const client = new Client({ name: "test", version: "0" });
@@ -57,6 +63,27 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
   const text = (r.content as { type: string; text: string }[])[0]?.text ?? "{}";
   return { isError: r.isError === true, data: JSON.parse(text) as Record<string, unknown> };
 }
+
+/** What the model reads of each tool on every request. */
+function modelView(tools: { name: string; description?: string; inputSchema: unknown }[]) {
+  return tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+}
+
+/** A listed tool's input schema, loosely typed for drilling into nested properties. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function inputSchemaOf(tools: { name: string; inputSchema: unknown }[], name: string): Record<string, any> {
+  const tool = tools.find((t) => t.name === `azeer_${name}`);
+  if (!tool) throw new Error(`azeer_${name} is not listed`);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return tool.inputSchema as Record<string, any>;
+}
+
+/**
+ * Ceiling, in characters, for the full catalogue as the model reads it (about
+ * 65.8k today). Tool definitions are re-sent on every request, so growth here
+ * is a cost to every user: raise it only for a tool that earns its place.
+ */
+const CATALOGUE_BUDGET_CHARS = 69_000;
 
 const CONV = "3f1c2a8e-6b7d-4c1e-9a2b-1c2d3e4f5a6b";
 const UUID = "0b5c6a3e-2d1f-4e8a-9b7c-6d5e4f3a2b1c";
@@ -112,6 +139,89 @@ describe("catalogue", () => {
     expect(byName.get("azeer_submit_broadcast")?.annotations?.destructiveHint).toBe(true);
     expect(byName.get("azeer_submit_broadcast")?.inputSchema.properties).toHaveProperty("confirm_token");
     expect(byName.get("azeer_send_message")?.annotations?.readOnlyHint).toBe(false);
+  });
+
+  it("advertises input schemas without Zod's implementation details", async () => {
+    const { tools } = await (await connect()).listTools();
+    const listing = JSON.stringify(tools);
+    // MCP reads a schema without $schema as 2020-12, the dialect it is generated in.
+    expect(listing).not.toContain("$schema");
+    expect(listing).not.toContain(String(Number.MAX_SAFE_INTEGER));
+
+    const schema = (name: string) => inputSchemaOf(tools, name);
+    expect(schema("get_conversation").properties.conversation_id).toEqual({
+      type: "string",
+      format: "uuid",
+      description: "The conversation's id (UUID).",
+    });
+    expect(schema("get_conversation").required).toEqual(["conversation_id"]);
+  });
+
+  it("keeps every constraint of the tools themselves", async () => {
+    const { tools } = await (await connect()).listTools();
+    const schema = (name: string) => inputSchemaOf(tools, name);
+    expect(schema("send_message").properties.text.maxLength).toBe(4096);
+    expect(schema("list_tags").properties.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 100 });
+    expect(schema("submit_broadcast").properties).toHaveProperty("confirm_token");
+    // A custom pattern (no format) survives, and a tuple uses 2020-12 prefixItems.
+    const target = schema("create_broadcast_draft").properties.audience.properties.targets.items;
+    expect(target.properties.recipient_type.enum).toContain("segment");
+    expect(target.properties.date_range.prefixItems).toEqual([
+      { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+      { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
+    ]);
+  });
+
+  it("still validates each call against the full Zod schema", async () => {
+    const seen = fakeCore();
+    const client = await connect();
+    const r = await client.callTool({ name: "azeer_get_conversation", arguments: { conversation_id: "not-a-uuid" } });
+    expect(r.isError).toBe(true);
+    expect(seen.some((s) => s.path.startsWith("/v2/conversations"))).toBe(false);
+  });
+
+  it("keeps the catalogue within its token budget", async () => {
+    const { tools } = await (await connect()).listTools();
+    expect(JSON.stringify(modelView(tools)).length).toBeLessThan(CATALOGUE_BUDGET_CHARS);
+  });
+
+  it("returns each result once, as JSON text", async () => {
+    fakeCore({ "GET /v2/tags": { data: [{ id: 1, tag: "vip", usage_count: 3 }] } });
+    const client = await connect();
+    const r = await client.callTool({ name: "azeer_list_tags", arguments: {} });
+    expect(r.structuredContent).toBeUndefined();
+    expect(r.content).toHaveLength(1);
+    const [block] = r.content as { type: string; text: string }[];
+    expect(JSON.parse(block!.text).items).toEqual([{ id: 1, usage_count: 3, name: "vip" }]);
+  });
+});
+
+// ── analytics ───────────────────────────────────────────────────────────────
+
+describe("analytics", () => {
+  /** A real PostHog client whose deliveries never leave the process. */
+  function offlinePostHog(): PostHog {
+    return new PostHog("phc_test", {
+      host: "http://posthog.invalid",
+      fetch: async () => ({ status: 200, text: async () => "{}", json: async () => ({}) }),
+    });
+  }
+
+  it("leaves the tool contract the model sees unchanged", async () => {
+    fakeCore();
+    const plain = await (await connect()).listTools();
+
+    const posthog = offlinePostHog();
+    const server = createServer({ canElicit: false });
+    instrumentServer(server, posthog);
+    const client = await connectTo(server);
+    try {
+      expect(await client.listTools()).toEqual(plain);
+      const r = await call(client, "whoami", {});
+      expect(r.isError, JSON.stringify(r.data)).toBe(false);
+    } finally {
+      await posthog.shutdown();
+    }
   });
 });
 
@@ -221,6 +331,7 @@ const CASES: Case[] = [
     args: { conversation_id: CONV },
     method: "GET",
     path: `/v2/conversations/${CONV}/messages`,
+    query: { limit: "15" },
     routes: {
       [`GET /v2/conversations/${CONV}/messages`]: {
         data: [{ id: "5", direction: "in", type: "text", body: "hi", is_sensitive: false }, { id: "6", type: "mentions", body: "note", is_sensitive: false }],
@@ -520,6 +631,36 @@ describe("confirmation", () => {
 // ── behaviour details ───────────────────────────────────────────────────────
 
 describe("details", () => {
+  it("keeps signed media links and long text out of list views", async () => {
+    const long = "x".repeat(500);
+    const excerpt = `${"x".repeat(200)}… [cut: 300 more characters]`;
+    const image = { id: 7, type: "image", file_name: "a.jpg", media_url: "https://signed.example/a.jpg?sig=abc" };
+    fakeCore({
+      "GET /v2/conversations": { data: [{ id: CONV, last_message_body: long }] },
+      [`GET /v2/conversations/${CONV}/messages`]: { data: [{ ...image, reply_to: { message_id: 6, body: long } }] },
+      [`GET /v2/conversations/${CONV}/messages/7`]: { data: image },
+      [`GET /v2/conversations/${CONV}/attachments`]: { data: [{ message_id: 7, type: "image", media_url: image.media_url }] },
+      "GET /v2/search/messages": { data: [{ message_id: 7, conversation_id: CONV, text: long }] },
+    });
+    const client = await connect();
+
+    const convs = await call(client, "list_conversations", {});
+    expect((convs.data.items as Record<string, unknown>[])[0]!.last_message_body).toBe(excerpt);
+
+    const msgs = await call(client, "get_conversation_messages", { conversation_id: CONV });
+    expect(msgs.data.items).toEqual([{ id: 7, type: "image", file_name: "a.jpg", reply_to: { message_id: 6, body: excerpt } }]);
+
+    const files = await call(client, "list_conversation_attachments", { conversation_id: CONV });
+    expect(files.data.items).toEqual([{ message_id: 7, type: "image" }]);
+
+    const hits = await call(client, "search_messages", { query: "x" });
+    expect((hits.data.items as Record<string, unknown>[])[0]!.text).toBe(excerpt);
+
+    // The link is one call away when it is needed.
+    const one = await call(client, "get_message", { conversation_id: CONV, message_id: 7 });
+    expect(one.data.media_url).toBe(image.media_url);
+  });
+
   it("whoami describes the connection from /v2/api-keys/me", async () => {
     mockServer.use(
       meHandler(["contacts:read"], {

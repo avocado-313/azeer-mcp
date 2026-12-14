@@ -9,10 +9,7 @@ import { AzeerToolError } from "../util/errors.js";
  */
 export function trimForModel(v: unknown, maxChars: number, depth = 0): unknown {
   if (depth > 12) return v;
-  if (typeof v === "string") {
-    if (v.length <= maxChars) return v;
-    return `${v.slice(0, maxChars)}… [cut: ${v.length - maxChars} more characters]`;
-  }
+  if (typeof v === "string") return truncate(v, maxChars);
   if (Array.isArray(v)) return v.map((x) => trimForModel(x, maxChars, depth + 1));
   if (v && typeof v === "object") {
     const out: Record<string, unknown> = {};
@@ -25,6 +22,25 @@ export function trimForModel(v: unknown, maxChars: number, depth = 0): unknown {
     return out;
   }
   return v;
+}
+
+/** Cut text to `maxChars`, saying how much was cut so the model knows it holds part of it. */
+export function truncate(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}… [cut: ${text.length - maxChars} more characters]`;
+}
+
+/**
+ * Length of the excerpts list views show (a conversation's last message, a
+ * search hit, a quoted reply). Lists repeat these per row, and every result
+ * stays in the model's context for the rest of the conversation; the full text
+ * is one get call away.
+ */
+export const PREVIEW_CHARS = 200;
+
+/** An excerpt of message text for a list view; anything that is not a string passes through. */
+export function preview(text: unknown): unknown {
+  return typeof text === "string" ? truncate(text, PREVIEW_CHARS) : text;
 }
 
 // ── cursors ─────────────────────────────────────────────────────────────────

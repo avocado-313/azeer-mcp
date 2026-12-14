@@ -32,12 +32,31 @@ function getClient(): PostHog | null {
   return client;
 }
 
-/** Attach PostHog MCP analytics to a server. Call before it serves requests. */
-export function instrumentServer(server: McpServer): void {
-  const posthog = getClient();
+/**
+ * Analytics must never change what the model sees or has to write. By default
+ * @posthog/mcp adds a required `context` argument (the agent explains every
+ * call), an `llm_model` argument and a `conversation_id` argument to every
+ * tool, and can append a handle to results. Across the whole catalogue that is
+ * roughly two thirds more tool-definition tokens on every request, plus extra
+ * output tokens on every call, paid by the people using this server. Tool
+ * calls, sessions, errors and timings are still captured.
+ */
+const TOOL_CONTRACT_NEUTRAL = {
+  context: false,
+  captureModel: false,
+  enableConversationId: false,
+} as const;
+
+/**
+ * Attach PostHog MCP analytics to a server. Call once its tools are
+ * registered and before it serves requests. `posthog` defaults to the
+ * process-wide client; nothing happens when analytics is off.
+ */
+export function instrumentServer(server: McpServer, posthog: PostHog | null = getClient()): void {
   if (!posthog) return;
 
   instrument(server, posthog, {
+    ...TOOL_CONTRACT_NEUTRAL,
     // stdout is the stdio JSON-RPC stream; SDK warnings go to the stderr logger.
     // It also reports every captured event, so keep it at debug to avoid per-call noise.
     logger: (message) => logger.debug({ component: "posthog-mcp" }, message),

@@ -1,10 +1,12 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { runWithAuth } from "../src/auth/context.js";
 import { CredentialError, parseIncoming } from "../src/auth/credential.js";
 import { azeerRequest } from "../src/azeer/client.js";
 import { issueConfirmToken, verifyConfirmToken } from "../src/native/confirm.js";
-import { decodeCursor, encodeCursor, pageOf, trimForModel } from "../src/tools/shape.js";
+import { advertisedInputSchema, compactSchema } from "../src/tools/schema.js";
+import { decodeCursor, encodeCursor, PREVIEW_CHARS, pageOf, preview, trimForModel } from "../src/tools/shape.js";
 import { AzeerToolError } from "../src/util/errors.js";
 import { BASE, mockServer } from "./mocks.js";
 import { TEST_KEY } from "./setup.js";
@@ -111,6 +113,12 @@ describe("shaping", () => {
     expect(Object.keys(out).sort()).toEqual(["e", "f", "g"]);
     expect(String(out.e)).toMatch(/cut: 50 more characters/);
   });
+  it("previews cut list-view text and pass other values through", () => {
+    expect(preview("short")).toBe("short");
+    expect(preview("y".repeat(PREVIEW_CHARS + 5))).toBe(`${"y".repeat(PREVIEW_CHARS)}… [cut: 5 more characters]`);
+    expect(preview(undefined)).toBeUndefined();
+    expect(preview(42)).toBe(42);
+  });
   it("cursor round trip and kind check", () => {
     const c = encodeCursor({ k: "contacts", p: 3 });
     expect(decodeCursor(c, "contacts")).toEqual({ k: "contacts", p: 3 });
@@ -122,6 +130,63 @@ describe("shaping", () => {
     expect(pageOf("k", [1], { total: 5 }, 3, 2).has_more).toBe(false);
     expect(pageOf("k", [1, 2], {}, 1, 2).has_more).toBe(true);
     expect(pageOf("k", [1, 2], { has_more: false }, 1, 2).next_cursor).toBeUndefined();
+  });
+});
+
+describe("advertised input schema", () => {
+  it("drops Zod's format regexes, integer range and dialect, and keeps the tool's constraints", () => {
+    const schema = advertisedInputSchema({
+      id: z.string().uuid().describe("An id."),
+      at: z.string().datetime({ offset: true }),
+      email: z.string().email().optional(),
+      count: z.number().int().positive().max(100),
+      code: z.string().regex(/^[A-Z]{2}$/).min(2).max(2),
+      kind: z.enum(["a", "b"]).default("a"),
+    });
+    expect(schema).toEqual({
+      type: "object",
+      properties: {
+        id: { type: "string", format: "uuid", description: "An id." },
+        at: { type: "string", format: "date-time" },
+        email: { type: "string", format: "email" },
+        count: { type: "integer", exclusiveMinimum: 0, maximum: 100 },
+        code: { type: "string", pattern: "^[A-Z]{2}$", minLength: 2, maxLength: 2 },
+        kind: { type: "string", enum: ["a", "b"], default: "a" },
+      },
+      required: ["id", "at", "count", "code"],
+    });
+  });
+
+  it("keeps a custom regex that Zod combines with a format", () => {
+    const schema = advertisedInputSchema({ v: z.string().uuid().regex(/^0/) });
+    expect(JSON.stringify(schema)).toContain('"pattern":"^0"');
+  });
+
+  it("recurses into subschemas only, never into data or property names", () => {
+    const uuid = { type: "string", format: "uuid", pattern: "zod-uuid-regex" };
+    const compacted = compactSchema({
+      type: "object",
+      properties: {
+        pattern: { type: "integer", maximum: Number.MAX_SAFE_INTEGER },
+        list: { type: "array", items: uuid, prefixItems: [uuid] },
+        either: { anyOf: [uuid, { type: "null" }] },
+        map: { type: "object", additionalProperties: uuid },
+        fixed: { const: { format: "uuid", pattern: "kept" } },
+      },
+      additionalProperties: false,
+    });
+    const clean = { type: "string", format: "uuid" };
+    expect(compacted).toEqual({
+      type: "object",
+      properties: {
+        pattern: { type: "integer" },
+        list: { type: "array", items: clean, prefixItems: [clean] },
+        either: { anyOf: [clean, { type: "null" }] },
+        map: { type: "object", additionalProperties: clean },
+        fixed: { const: { format: "uuid", pattern: "kept" } },
+      },
+      additionalProperties: false,
+    });
   });
 });
 

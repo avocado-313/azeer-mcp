@@ -9,7 +9,7 @@ import type { Principal } from "./auth/principal.js";
 import { registerPrompts } from "./native/prompts.js";
 import { registerResources } from "./native/resources.js";
 import { ALL_TOOLS } from "./tools/index.js";
-import { offered, registerTool } from "./tools/registry.js";
+import { offered, registerTools } from "./tools/registry.js";
 import { SERVER_NAME, VERSION } from "./version.js";
 
 function instructions(principal: Principal | undefined): string {
@@ -47,7 +47,7 @@ export function createServer(opts: ServerOptions): McpServer {
     },
   );
   const tools = ALL_TOOLS.filter((t) => offered(t, opts.principal));
-  for (const spec of tools) registerTool(server, spec, { canElicit: opts.canElicit });
+  registerTools(server, tools, { canElicit: opts.canElicit });
   const names = new Set(tools.map((t) => t.name));
   // Capabilities are declared up front; when a connection may use no prompt
   // or resource, the lists must still answer (empty), not "method not found".

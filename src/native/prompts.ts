@@ -41,7 +41,7 @@ Do not assign anything yet. When I approve rows, assign them with ${t("assign_co
     args: { conversation_id: z.string().uuid().describe("The conversation's id.") },
     text: (a) =>
       `Summarise the Azeer conversation ${a.conversation_id ?? "(ask me which one)"}.
-1. Get it with ${t("get_conversation")} and read the messages with ${t("get_conversation_messages")}, going back with next_cursor until you have the whole thread or the last 100 messages.
+1. Get it with ${t("get_conversation")} and read the messages with ${t("get_conversation_messages")} (limit 50), going back with next_cursor until you have the whole thread or the last 100 messages.
 2. Write: who the customer is, what they asked, what was promised, what is still open, and the mood.
 3. Draft the next reply in the customer's language and tone. If the WhatsApp 24-hour window has closed (last_incoming_at older than 24 h), say so and suggest a template instead.
 Do not send anything. If I approve the draft, send it with ${t("send_message")} and a client_message_id.`,
