@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { type CallToolResult, ListToolsRequestSchema, type Tool, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z, type ZodRawShape } from "zod";
 import { requireAuth } from "../auth/context.js";
 import { type Principal, resolvePrincipal } from "../auth/principal.js";
@@ -8,6 +8,8 @@ import { issueConfirmToken, verifyConfirmToken } from "../native/confirm.js";
 import { AzeerToolError, toErrorPayload } from "../util/errors.js";
 import { logger } from "../util/logger.js";
 import { checkRateLimit } from "../util/ratelimit.js";
+import { fitResult, resumptionOf } from "./budget.js";
+import { advertisedInputSchema } from "./schema.js";
 import { trimForModel } from "./shape.js";
 
 const config = loadConfig();
@@ -109,13 +111,56 @@ function annotationsFor(spec: AnyToolSpec): ToolAnnotations {
   };
 }
 
-function okResult(data: unknown): CallToolResult {
+/** Size facts about a tool result, for analytics; never its content. */
+export interface ResultStats {
+  chars: number;
+  items?: number;
+  /** The list was cut to fit the result budget. */
+  cut: boolean;
+}
+
+/**
+ * Size facts read from a result itself, so they hold for any copy of it (the
+ * MCP SDK re-parses results before analytics sees them). Undefined for a
+ * result that is not one JSON text block, such as an error.
+ */
+export function resultStats(result: unknown): ResultStats | undefined {
+  const content = (result as CallToolResult | null)?.content;
+  const block = Array.isArray(content) && content.length === 1 ? content[0] : undefined;
+  if (!block || block.type !== "text" || (result as CallToolResult).isError) return undefined;
+  let body: unknown;
+  try {
+    body = JSON.parse(block.text);
+  } catch {
+    return undefined;
+  }
+  const list = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  return {
+    chars: block.text.length,
+    ...(Array.isArray(list.items) ? { items: list.items.length } : {}),
+    cut: list.page_shortened === true || typeof list.omitted_items === "number",
+  };
+}
+
+/**
+ * A successful result: the shaped data, always a JSON object, within the
+ * result budget (budget.ts), as one text block. There is no
+ * structuredContent: no tool declares an outputSchema, so it would repeat the
+ * same JSON, and clients that pass the whole result to the model would pay for
+ * it twice.
+ */
+function okResult(tool: string, data: unknown): CallToolResult {
+  // Read before shaping: the resumption travels under a symbol key, which shaping drops.
+  const resume = resumptionOf(data);
   const shaped = trimForModel(data, config.maxTextChars);
-  const structured =
-    shaped !== null && typeof shaped === "object" && !Array.isArray(shaped)
-      ? (shaped as Record<string, unknown>)
-      : { result: shaped ?? null };
-  return { content: [{ type: "text", text: JSON.stringify(structured) }], structuredContent: structured };
+  const body = shaped !== null && typeof shaped === "object" && !Array.isArray(shaped) ? shaped : { result: shaped ?? null };
+  const fitted = fitResult(body, resume, config.maxResultChars);
+  if (fitted.cut) {
+    logger.info({ tool, chars: fitted.chars, kept: fitted.cut.kept, of: fitted.cut.of }, "result cut to fit the budget");
+  } else if (fitted.oversize) {
+    logger.warn({ tool, chars: fitted.chars, budget: config.maxResultChars }, "result over budget and cannot be cut");
+  }
+  return { content: [{ type: "text", text: JSON.stringify(fitted.data) }] };
 }
 
 function errorResult(err: unknown): CallToolResult {
@@ -125,33 +170,73 @@ function errorResult(err: unknown): CallToolResult {
 const confirmField = z
   .string()
   .optional()
-  .describe(
-    "Leave empty on the first call: you get a preview and a confirm_token. Show the preview to the person and call again with the same arguments plus confirm_token only if they agree.",
-  );
+  .describe("Omit at first: the call returns a preview and a confirm_token. Repeat the same call with it only after the person agreed.");
 
 export interface RegisterOptions {
   /** The transport can ask the person mid-call (stdio). */
   canElicit: boolean;
 }
 
+/** The arguments a tool accepts: its own, plus confirm_token when it asks first. */
+function inputShape(spec: AnyToolSpec): ZodRawShape {
+  return spec.confirm ? { ...(spec.inputSchema ?? {}), confirm_token: confirmField } : { ...(spec.inputSchema ?? {}) };
+}
+
+const definitions = new WeakMap<AnyToolSpec, Tool>();
+
+/**
+ * How tools/list describes a tool, with the compact input schema (see
+ * schema.ts). Specs never change, and the stateless HTTP transport builds a
+ * server per request, so each definition is built once per process.
+ */
+function toolDefinition(spec: AnyToolSpec): Tool {
+  let definition = definitions.get(spec);
+  if (!definition) {
+    definition = {
+      name: TOOL_PREFIX + spec.name,
+      title: spec.title,
+      description: spec.description,
+      inputSchema: advertisedInputSchema(inputShape(spec)) as Tool["inputSchema"],
+      annotations: annotationsFor(spec),
+      // What McpServer declares for a tool registered without task support.
+      execution: { taskSupport: "forbidden" },
+    };
+    definitions.set(spec, definition);
+  }
+  return definition;
+}
+
+/**
+ * Register the tools a connection may use and answer tools/list for them.
+ *
+ * McpServer would list each tool with its Zod shape converted verbatim; this
+ * listing advertises the same tools with the compact schema instead, while
+ * McpServer still validates every call against the full Zod shape. Install it
+ * before anything that wraps request handlers (analytics), so they wrap this
+ * one. Each listing gets its own copy, so nothing that handles the response
+ * can change the cached definitions.
+ */
+export function registerTools(server: McpServer, specs: readonly AnyToolSpec[], opts: RegisterOptions): void {
+  for (const spec of specs) registerTool(server, spec, opts);
+  server.server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: specs.map((spec) => structuredClone(toolDefinition(spec))),
+  }));
+}
+
 /**
  * Register a tool with consistent cross-cutting behaviour: authentication,
  * read-only mode, per-credential rate limiting, confirmation of high-impact
- * actions, audit logging of writes (ids only), trimmed structured output and
- * stable error mapping.
+ * actions, audit logging of writes (ids only), trimmed JSON output and stable
+ * error mapping.
  */
-export function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOptions): void {
+function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOptions): void {
   const name = TOOL_PREFIX + spec.name;
-  const shape: ZodRawShape = spec.confirm
-    ? { ...(spec.inputSchema ?? {}), confirm_token: confirmField }
-    : { ...(spec.inputSchema ?? {}) };
-
   server.registerTool(
     name,
     {
       title: spec.title,
       description: spec.description,
-      inputSchema: shape,
+      inputSchema: inputShape(spec),
       annotations: annotationsFor(spec),
     },
     (async (rawArgs: Record<string, unknown>, extra: { signal: AbortSignal }): Promise<CallToolResult> => {
@@ -189,11 +274,11 @@ export function registerTool(server: McpServer, spec: AnyToolSpec, opts: Registe
                 { signal: extra.signal },
               );
               if (answer.action !== "accept" || answer.content?.confirm !== true) {
-                return okResult({ cancelled: true, message: "The person did not confirm; nothing was done." });
+                return okResult(name, { cancelled: true, message: "The person did not confirm; nothing was done." });
               }
             } else {
               const issued = issueConfirmToken(auth.credential.fingerprint, name, args);
-              return okResult({
+              return okResult(name, {
                 confirmation_required: true,
                 preview,
                 confirm_token: issued.token,
@@ -220,7 +305,7 @@ export function registerTool(server: McpServer, spec: AnyToolSpec, opts: Registe
             "write tool invoked",
           );
         }
-        return okResult(data);
+        return okResult(name, data);
       } catch (err) {
         if (!(err instanceof AzeerToolError)) logger.error({ tool: name, err }, "unexpected tool error");
         return errorResult(err);

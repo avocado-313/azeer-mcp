@@ -5,7 +5,7 @@ import { CredentialError, parseIncoming } from "../auth/credential.js";
 import { resolvePrincipal } from "../auth/principal.js";
 import { MCP_SCOPES } from "../auth/scopes.js";
 import { pingAzeer } from "../azeer/client.js";
-import { loadConfig, oauthEnabled } from "../config.js";
+import { loadConfig, oauthEnabled, parseToolsets, type Toolset } from "../config.js";
 import { createServer } from "../server.js";
 import { clientBlockedFor, recentlyRefused, recordRefusal } from "../util/authguard.js";
 import { AzeerToolError } from "../util/errors.js";
@@ -24,6 +24,11 @@ import { VERSION } from "../version.js";
  * A request without a usable credential gets 401 with WWW-Authenticate
  * pointing at the protected-resource metadata (RFC 9728), from which the app
  * finds Azeer's authorization server and starts the connect flow.
+ *
+ * A connection can ask for fewer tools with `?toolsets=core` (or a list of
+ * toolsets) on the endpoint URL. The OAuth resource stays the URL without the
+ * query: clients take it from the protected-resource metadata, and its path
+ * is what they match the endpoint against.
  */
 export async function startHttp(): Promise<() => Promise<void>> {
   const config = loadConfig();
@@ -123,7 +128,20 @@ export async function startHttp(): Promise<() => Promise<void>> {
     res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message }, id: null });
   };
 
+  /** The toolsets the endpoint URL asks for (`?toolsets=a,b`, repeatable); undefined: all. */
+  const requestedToolsets = (req: Request): readonly Toolset[] | undefined => {
+    const values = new URL(req.originalUrl, "http://localhost").searchParams.getAll("toolsets");
+    return values.length > 0 ? parseToolsets(values.flatMap((v) => v.split(","))) : undefined;
+  };
+
   const handle = async (req: Request, res: Response) => {
+    let toolsets: readonly Toolset[] | undefined;
+    try {
+      toolsets = requestedToolsets(req);
+    } catch (err) {
+      res.status(400).json({ jsonrpc: "2.0", error: { code: -32602, message: (err as Error).message }, id: null });
+      return;
+    }
     // Cloudflare sets CF-Connecting-IP on every request it proxies (overwriting any
     // client value); without it, the peer as seen through the trusted proxies.
     const client = req.header("cf-connecting-ip") || req.ip || "unknown";
@@ -172,7 +190,7 @@ export async function startHttp(): Promise<() => Promise<void>> {
         return;
       }
 
-      const server = createServer({ principal, canElicit: false });
+      const server = createServer({ principal, canElicit: false, toolsets });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

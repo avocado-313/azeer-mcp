@@ -38,6 +38,40 @@ export const TOOLSETS = [
 ] as const;
 export type Toolset = (typeof TOOLSETS)[number];
 
+/**
+ * Named sets of toolsets. `core` is the day-to-day support work (inbox,
+ * messaging, contacts and the directory of people, teams and tags); a
+ * connection that only needs it reads less than half of the tool catalogue
+ * (a test holds that).
+ */
+export const TOOLSET_PRESETS: Readonly<Record<string, readonly Toolset[]>> = {
+  all: TOOLSETS,
+  core: ["inbox", "messaging", "contacts", "directory"],
+};
+
+/**
+ * Toolsets named by toolset or preset (`core,broadcasts`), in catalogue order
+ * and without repeats. Throws on a name that is neither, listing what is valid.
+ */
+export function parseToolsets(names: readonly string[]): Toolset[] {
+  const wanted = new Set<Toolset>();
+  const unknown: string[] = [];
+  for (const raw of names) {
+    const name = raw.trim().toLowerCase();
+    if (!name) continue;
+    const preset = TOOLSET_PRESETS[name];
+    if (preset) preset.forEach((t) => wanted.add(t));
+    else if ((TOOLSETS as readonly string[]).includes(name)) wanted.add(name as Toolset);
+    else unknown.push(raw.trim());
+  }
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown toolsets: ${unknown.join(", ")}. Use any of ${TOOLSETS.join(", ")}, or a preset: ${Object.keys(TOOLSET_PRESETS).join(", ")}.`,
+    );
+  }
+  return TOOLSETS.filter((t) => wanted.has(t));
+}
+
 const ConfigSchema = z.object({
   transport: z.enum(["stdio", "http"]).default("stdio"),
   /** The Azeer API this server calls (may be an in-cluster address). */
@@ -78,6 +112,8 @@ const ConfigSchema = z.object({
   confirmSecret: z.string().min(32).optional(),
   /** Message bodies and other long strings are cut to this many characters. */
   maxTextChars: z.coerce.number().int().min(200).default(4_000),
+  /** A tool result is at most about this many characters; longer lists are cut and continue by cursor. */
+  maxResultChars: z.coerce.number().int().min(2_000).default(40_000),
   auditHashSalt: z.string().default(""),
   /** PostHog MCP analytics. Disabled unless a project token is set. */
   posthogProjectToken: z.string().min(1).optional(),
@@ -118,6 +154,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     toolsets: env.AZEER_TOOLSETS,
     confirmSecret: env.CONFIRM_SECRET || undefined,
     maxTextChars: env.MAX_TEXT_CHARS,
+    maxResultChars: env.MAX_RESULT_CHARS,
     auditHashSalt: env.AUDIT_HASH_SALT,
     posthogProjectToken: env.POSTHOG_PROJECT_TOKEN || undefined,
     posthogHost: env.POSTHOG_HOST || undefined,
@@ -130,11 +167,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const c = parsed.data;
 
-  const unknown = c.toolsets.filter((t) => !(TOOLSETS as readonly string[]).includes(t));
-  if (unknown.length > 0) {
-    throw new Error(`AZEER_TOOLSETS has unknown toolsets: ${unknown.join(", ")} (known: ${TOOLSETS.join(", ")})`);
+  let enabledToolsets: readonly Toolset[] = TOOLSETS;
+  if (c.toolsets.length > 0) {
+    try {
+      enabledToolsets = parseToolsets(c.toolsets);
+    } catch (err) {
+      throw new Error(`AZEER_TOOLSETS: ${(err as Error).message}`);
+    }
   }
-  const enabledToolsets = c.toolsets.length > 0 ? (c.toolsets as Toolset[]) : TOOLSETS;
+  if (c.maxResultChars < 2 * c.maxTextChars) {
+    throw new Error("MAX_RESULT_CHARS must be at least twice MAX_TEXT_CHARS, so a result holds at least one long text in full");
+  }
 
   if (c.transport === "stdio") {
     if (!c.apiKey) throw new Error("AZEER_API_KEY is required when MCP_TRANSPORT=stdio");
