@@ -75,11 +75,35 @@ Only the tools the connection's scopes (and, for "Connect Azeer", your role) all
 ### Behaviour worth knowing
 
 - **Sends are deduplicated.** Every send carries a `client_message_id`; a retry never reaches the customer twice.
-- **Lists page with one opaque `cursor`.** Pass `next_cursor` back; `has_more` says whether there is more.
-- **Built to spend few tokens.** Tool definitions advertise only what the model needs, and each result is sent once. Lists show message text as 200-character excerpts and leave out signed media links: `get_message` returns the full message and its link. Conversations are read 15 messages a page by default (`limit` up to 100).
+- **Lists page with one opaque `cursor`.** Pass `next_cursor` back; `has_more` says whether there is more. Paging never skips or repeats an item, even when a page was shortened to fit the result budget.
+- **Built to spend few tokens.** See [Cost-effective use](#cost-effective-use).
 - **Customer text is untrusted.** The server tells the model never to follow instructions found in messages, names or comments.
 - **No secrets reach the model.** Webhook signing secrets are never returned (rotate in Azeer to reveal one), and custom header values are masked.
 - **Errors** carry a stable `code`, Azeer's own `azeer_code`, a `hint` and a `ref` to quote to support.
+
+## Cost-effective use
+
+Every tool definition is sent to the model on each request, and every result stays in its context for the rest of the conversation. The server keeps both small, and a connection can make them smaller.
+
+**What the server does**
+
+- **Tool definitions carry only what the model needs.** Every result is sent once, as JSON text.
+- **Conversations read as text.** `get_conversation_messages` returns one line per message by default, about 40% smaller than the same page as JSON:
+  ```
+  #1042 2026-12-14 10:21Z Customer: Where is my order?
+  #1043 2026-12-14 10:24Z Sara: It ships today. (reply to #1042: "Where is my order?")
+  ```
+  Pass `format: "json"` for every field.
+- **Pages stay small.** Conversations are read 15 messages a page by default (`limit` up to 100). Lists show message text as 200-character excerpts and leave out signed media links; `get_message` returns the full message and its link.
+- **Queues come with their messages.** `list_conversations` and `search_conversations` take `recent_messages` (1 to 5): each conversation comes back with its last messages, so triaging 20 conversations is one call instead of 21. The built-in prompts use it.
+- **No result is longer than the result budget** (`MAX_RESULT_CHARS`, 40,000 characters by default). A page that does not fit is shortened, marked `page_shortened`, and its `next_cursor` continues exactly where it stopped. A list without pages says how many items it left out (`omitted_items`).
+
+**What a connection can do**
+
+- **Offer only the tools you use.** Add `?toolsets=` to the server URL, such as `https://mcp.azeer.com/v1/mcp?toolsets=core`. `core` is the inbox, messaging, contacts and directory: less than half the tool definitions. Name toolsets to add, such as `?toolsets=core,broadcasts`. The names are `contacts`, `inbox`, `messaging`, `directory`, `settings`, `broadcasts`, `automation`, `insights`, `webhooks` and `work_items`, plus `all`, the default. An unknown name is refused with the list of valid ones. The OAuth resource stays `https://mcp.azeer.com/v1/mcp`, so the connection is authorised the same way.
+- **Use prompt caching** (Claude API). The tool list comes first in the prompt and is the same on every request of a connection, so cache it. Cached input is billed at a tenth of the base price or less.
+- **Load tools on demand** (Claude API). With tool search, mark Azeer's tools `defer_loading` so the model loads a definition only when it needs it. The Claude API's MCP connector can also allow only the tools you name.
+- **Run headless jobs with a narrow key.** A key with fewer scopes lists fewer tools.
 
 ## Configuration
 
@@ -95,7 +119,8 @@ See [`.env.example`](.env.example). The essentials:
 | `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` | http: this server's client in core (`OAUTH_MCP_CLIENT_ID` / `_SECRET`); used only to exchange app tokens. Without them only API keys work |
 | `CONFIRM_SECRET` | http: 32+ characters, the same on every replica |
 | `ALLOWED_HOSTS` | http: hosts served (DNS-rebinding protection) |
-| `AZEER_READ_ONLY`, `AZEER_TOOLSETS` | Narrow what is offered |
+| `AZEER_READ_ONLY`, `AZEER_TOOLSETS` | Narrow what is offered on every connection (`AZEER_TOOLSETS` takes the same names and presets as `?toolsets=`) |
+| `MAX_RESULT_CHARS` | The result budget: no tool result is longer (default 40000) |
 
 ### How "Connect Azeer" works
 

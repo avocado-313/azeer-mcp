@@ -8,6 +8,7 @@ import { PostHog } from "posthog-node";
 import { describe, expect, it } from "vitest";
 import { instrumentServer } from "../src/analytics.js";
 import type { Principal } from "../src/auth/principal.js";
+import { type Toolset, TOOLSET_PRESETS } from "../src/config.js";
 import { createServer } from "../src/server.js";
 import { ALL_TOOLS } from "../src/tools/index.js";
 import { templateVariableCounts } from "../src/tools/messaging.js";
@@ -83,7 +84,7 @@ function inputSchemaOf(tools: { name: string; inputSchema: unknown }[], name: st
  * 65.8k today). Tool definitions are re-sent on every request, so growth here
  * is a cost to every user: raise it only for a tool that earns its place.
  */
-const CATALOGUE_BUDGET_CHARS = 69_000;
+const CATALOGUE_BUDGET_CHARS = 68_000;
 
 const CONV = "3f1c2a8e-6b7d-4c1e-9a2b-1c2d3e4f5a6b";
 const UUID = "0b5c6a3e-2d1f-4e8a-9b7c-6d5e4f3a2b1c";
@@ -185,6 +186,12 @@ describe("catalogue", () => {
     expect(JSON.stringify(modelView(tools)).length).toBeLessThan(CATALOGUE_BUDGET_CHARS);
   });
 
+  it("keeps the core preset under half the catalogue", async () => {
+    const size = async (toolsets?: readonly Toolset[]) =>
+      JSON.stringify(modelView((await (await connectTo(createServer({ canElicit: false, toolsets }))).listTools()).tools)).length;
+    expect(await size(TOOLSET_PRESETS.core)).toBeLessThan((await size()) / 2);
+  });
+
   it("returns each result once, as JSON text", async () => {
     fakeCore({ "GET /v2/tags": { data: [{ id: 1, tag: "vip", usage_count: 3 }] } });
     const client = await connect();
@@ -199,13 +206,34 @@ describe("catalogue", () => {
 // ── analytics ───────────────────────────────────────────────────────────────
 
 describe("analytics", () => {
-  /** A real PostHog client whose deliveries never leave the process. */
-  function offlinePostHog(): PostHog {
+  /** A real PostHog client whose deliveries never leave the process; `sent` collects the events. */
+  function offlinePostHog(sent: Record<string, unknown>[] = []): PostHog {
     return new PostHog("phc_test", {
       host: "http://posthog.invalid",
-      fetch: async () => ({ status: 200, text: async () => "{}", json: async () => ({}) }),
+      disableCompression: true,
+      fetch: async (_url, options) => {
+        const body = JSON.parse(String(options.body)) as { batch?: Record<string, unknown>[] };
+        sent.push(...(body.batch ?? []));
+        return { status: 200, text: async () => "{}", json: async () => ({}) };
+      },
     });
   }
+
+  it("records each call's result size, never its content", async () => {
+    fakeCore({ "GET /v2/tags": { data: [{ id: 1, tag: "vip-customers", usage_count: 3 }] } });
+    const sent: Record<string, unknown>[] = [];
+    const posthog = offlinePostHog(sent);
+    const server = createServer({ canElicit: false });
+    instrumentServer(server, posthog);
+    const client = await connectTo(server);
+    await call(client, "list_tags", {});
+    await posthog.shutdown();
+    const event = sent.find((e) => e.event === "$mcp_tool_call");
+    const props = event?.properties as Record<string, unknown>;
+    expect(props).toMatchObject({ result_items: 1, result_cut: false });
+    expect(props.result_chars).toBeGreaterThan(10);
+    expect(JSON.stringify(event)).not.toContain("vip-customers");
+  });
 
   it("leaves the tool contract the model sees unchanged", async () => {
     fakeCore();
@@ -228,6 +256,8 @@ describe("analytics", () => {
 // ── one contract case per tool ──────────────────────────────────────────────
 
 interface Case {
+  /** Test title, when one tool has several cases. */
+  name?: string;
   tool: string;
   args: Record<string, unknown>;
   method: string;
@@ -334,13 +364,32 @@ const CASES: Case[] = [
     query: { limit: "15" },
     routes: {
       [`GET /v2/conversations/${CONV}/messages`]: {
-        data: [{ id: "5", direction: "in", type: "text", body: "hi", is_sensitive: false }, { id: "6", type: "mentions", body: "note", is_sensitive: false }],
+        data: [
+          { id: "5", direction: "in", type: "text", body: "hi", is_sensitive: false, created_at: "2026-12-14T10:21:37.123Z" },
+          { id: "6", type: "mentions", body: "note", is_sensitive: false, agent: { id: 4, name: "Sara" }, created_at: "2026-12-14T10:22:00Z" },
+        ],
         meta: { has_more_before: true, cursor_before: "5" },
       },
     },
     expect: (d) => {
-      expect(d.items).toEqual([{ id: "5", direction: "in", type: "text", body: "hi" }, { id: "6", type: "mentions", body: "note", internal_note: true }]);
+      expect(d.items).toEqual(["#5 2026-12-14 10:21Z Customer: hi", "#6 2026-12-14 10:22Z Note by Sara: note"]);
       expect(d.next_cursor).toBeTypeOf("string");
+    },
+  },
+  {
+    name: "get_conversation_messages with format json",
+    tool: "get_conversation_messages",
+    args: { conversation_id: CONV, format: "json" },
+    method: "GET",
+    path: `/v2/conversations/${CONV}/messages`,
+    routes: {
+      [`GET /v2/conversations/${CONV}/messages`]: {
+        data: [{ id: "5", direction: "in", type: "text", body: "hi", is_sensitive: false }, { id: "6", type: "mentions", body: "note", is_sensitive: false }],
+        meta: {},
+      },
+    },
+    expect: (d) => {
+      expect(d.items).toEqual([{ id: "5", direction: "in", type: "text", body: "hi" }, { id: "6", type: "mentions", body: "note", internal_note: true }]);
     },
   },
   { tool: "get_message", args: { conversation_id: CONV, message_id: 6 }, method: "GET", path: `/v2/conversations/${CONV}/messages/6` },
@@ -550,7 +599,7 @@ describe("tool contracts", () => {
   });
 
   for (const c of CASES) {
-    it(`${c.tool} → ${c.method} ${c.path}`, async () => {
+    it(c.name ?? `${c.tool} → ${c.method} ${c.path}`, async () => {
       const seen = fakeCore(c.routes);
       const client = await connect();
       const r = await call(client, c.tool, c.args);
@@ -647,8 +696,10 @@ describe("details", () => {
     const convs = await call(client, "list_conversations", {});
     expect((convs.data.items as Record<string, unknown>[])[0]!.last_message_body).toBe(excerpt);
 
-    const msgs = await call(client, "get_conversation_messages", { conversation_id: CONV });
+    const msgs = await call(client, "get_conversation_messages", { conversation_id: CONV, format: "json" });
     expect(msgs.data.items).toEqual([{ id: 7, type: "image", file_name: "a.jpg", reply_to: { message_id: 6, body: excerpt } }]);
+    const lines = await call(client, "get_conversation_messages", { conversation_id: CONV });
+    expect(lines.data.items).toEqual([`#7 Business: [image: a.jpg] (reply to #6: "${"x".repeat(80)}…")`]);
 
     const files = await call(client, "list_conversation_attachments", { conversation_id: CONV });
     expect(files.data.items).toEqual([{ message_id: 7, type: "image" }]);
@@ -770,3 +821,123 @@ describe("details", () => {
     expect(text).toContain("untrusted");
   });
 });
+
+// ── result budget ───────────────────────────────────────────────────────────
+
+/** Follow next_cursor until the list ends; every page's result stays within the budget. */
+async function readAll(client: Client, tool: string, args: Record<string, unknown>) {
+  const pages: Record<string, unknown>[] = [];
+  let cursor: string | undefined;
+  do {
+    const r = await client.callTool({ name: `azeer_${tool}`, arguments: { ...args, ...(cursor ? { cursor } : {}) } });
+    const text = (r.content as { text: string }[])[0]!.text;
+    expect(text.length).toBeLessThan(41_000);
+    const page = JSON.parse(text) as Record<string, unknown>;
+    pages.push(page);
+    cursor = page.has_more ? (page.next_cursor as string) : undefined;
+  } while (cursor && pages.length < 10);
+  return pages;
+}
+
+describe("result budget", () => {
+  it("cuts a page that does not fit and resumes it exactly, without gaps or repeats", async () => {
+    const tags = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, tag: `t${i + 1}`, description: "d".repeat(1_000) }));
+    const seen = fakeCore({ "GET /v2/tags": { data: tags, meta: { total: 60 } } });
+    const client = await connect();
+    const pages = await readAll(client, "list_tags", { limit: 60 });
+    expect(pages.length).toBeGreaterThan(1);
+    const ids = pages.flatMap((p) => (p.items as { id: number }[]).map((t) => t.id));
+    expect(ids).toEqual(tags.map((t) => t.id));
+    // Resuming replays the same upstream page with the same size.
+    const asked = seen.filter((x) => x.path === "/v2/tags").map((x) => x.query);
+    expect(asked.every((q) => q.page === "1" && q.limit === "60")).toBe(true);
+  });
+
+  it("keeps the newest messages when a page is cut, then continues further back", async () => {
+    const messages = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, direction: "in", type: "text", body: "m".repeat(2_000) }));
+    fakeCore({
+      [`GET /v2/conversations/${CONV}/messages`]: { data: messages, meta: { has_more_before: true, cursor_before: "older" } },
+    });
+    const client = await connect();
+    const first = await call(client, "get_conversation_messages", { conversation_id: CONV, limit: 30 });
+    const firstIds = (first.data.items as string[]).map((l) => Number(l.match(/^#(\d+)/)![1]));
+    expect(firstIds.at(-1)).toBe(30);
+    expect(firstIds.length).toBeLessThan(30);
+
+    const second = await call(client, "get_conversation_messages", { conversation_id: CONV, cursor: first.data.next_cursor });
+    const secondIds = (second.data.items as string[]).map((l) => Number(l.match(/^#(\d+)/)![1]));
+    expect([...secondIds, ...firstIds]).toEqual(messages.map((m) => m.id));
+    // The rest of the page delivered, the next cursor goes to older messages.
+    const next = JSON.parse(Buffer.from(second.data.next_cursor as string, "base64url").toString()) as Record<string, unknown>;
+    expect(next).toMatchObject({ b: "older", l: 30 });
+    expect(next.s).toBeUndefined();
+  });
+
+  it("says what a list without pages left out", async () => {
+    const fields = Array.from({ length: 50 }, (_, i) => ({ id: i, name: `f${i}`, description: "d".repeat(1_500) }));
+    fakeCore({ "GET /v2/custom-fields": { data: fields } });
+    const r = await call(await connect(), "list_custom_fields", {});
+    expect(r.data.omitted_items).toBe(50 - (r.data.items as unknown[]).length);
+    expect(r.data.next_cursor).toBeUndefined();
+  });
+});
+
+// ── digests ─────────────────────────────────────────────────────────────────
+
+describe("digests", () => {
+  const C2 = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+  it("returns a queue with each conversation's last messages in one call", async () => {
+    const seen = fakeCore({
+      "GET /v2/conversations": { data: [{ id: CONV, status: "open" }, { id: C2, status: "open" }] },
+      [`GET /v2/conversations/${CONV}/messages`]: {
+        data: [
+          { id: 1, direction: "in", type: "text", body: "Where is my order?" },
+          { id: 2, direction: "out", type: "text", body: "Checking", agent: { name: "Sara" } },
+        ],
+      },
+      [`GET /v2/conversations/${C2}/messages`]: { status: 404 },
+    });
+    const r = await call(await connect(), "list_conversations", { view: "unassigned", recent_messages: 2 });
+    expect(r.data.items).toEqual([
+      { id: CONV, status: "open", recent_messages: ["#1 Customer: Where is my order?", "#2 Sara: Checking"] },
+      { id: C2, status: "open", recent_messages_error: "not_found" },
+    ]);
+    expect(seen.find((x) => x.path === `/v2/conversations/${CONV}/messages`)?.query).toEqual({ limit: "2" });
+  });
+
+  it("digests search hits by their conversation_id", async () => {
+    fakeCore({
+      "GET /v2/search/conversations": { data: [{ conversation_id: CONV, name: "Lina" }] },
+      [`GET /v2/conversations/${CONV}/messages`]: { data: [{ id: 3, direction: "in", type: "text", body: "Hello?" }] },
+    });
+    const r = await call(await connect(), "search_conversations", { replied: false, recent_messages: 1 });
+    expect(r.data.items).toEqual([{ conversation_id: CONV, name: "Lina", recent_messages: ["#3 Customer: Hello?"] }]);
+  });
+
+  it("bounds how many conversations one digest covers", async () => {
+    const seen = fakeCore();
+    const r = await call(await connect(), "list_conversations", { recent_messages: 3, limit: 50 });
+    expect(r.isError).toBe(true);
+    expect(r.data.message).toMatch(/at most 25/);
+    expect(seen.some((x) => x.path === "/v2/conversations")).toBe(false);
+  });
+});
+
+// ── toolsets per connection ─────────────────────────────────────────────────
+
+describe("toolsets per connection", () => {
+  it("offers only the toolsets the connection asked for, and the prompts they support", async () => {
+    const client = await connectTo(createServer({ canElicit: false, toolsets: ["inbox", "directory"] }));
+    const { tools } = await client.listTools();
+    const offeredSets = new Set(tools.map((t) => ALL_TOOLS.find((s) => `azeer_${s.name}` === t.name)!.toolset));
+    expect([...offeredSets].sort()).toEqual(["directory", "inbox"]);
+    const { prompts } = await client.listPrompts();
+    expect(prompts.map((p) => p.name)).toContain("triage_unassigned");
+    expect(prompts.map((p) => p.name)).not.toContain("draft_broadcast");
+    // A tool outside the selection does not exist for this connection.
+    const r = await client.callTool({ name: "azeer_list_broadcasts", arguments: {} });
+    expect(r.isError).toBe(true);
+  });
+});
+

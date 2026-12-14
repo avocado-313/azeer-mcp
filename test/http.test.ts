@@ -51,8 +51,8 @@ const initialize = {
   params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } },
 };
 
-function post(headers: Record<string, string>, body: unknown = initialize) {
-  return fetch(MCP, {
+function post(headers: Record<string, string>, body: unknown = initialize, url = MCP) {
+  return fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
     body: JSON.stringify(body),
@@ -189,5 +189,57 @@ describe("http transport", () => {
     // Another client is unaffected.
     mockServer.use(meHandler());
     expect((await post({ "X-API-Key": "azr_live_testkey0000000000000000", "CF-Connecting-IP": "192.0.2.1" })).status).toBe(200);
+  });
+
+  it("offers only the toolsets a connection's URL asks for", async () => {
+    mockServer.use(
+      local(),
+      http.post(`${BASE}/v2/oauth/token`, () => HttpResponse.json({ access_token: "azo_at_core", token_type: "Bearer", expires_in: 600 })),
+      http.get(`${BASE}/v2/api-keys/me`, () =>
+        HttpResponse.json({
+          success: true,
+          data: {
+            id: "k",
+            business_id: "b",
+            name: "Claude connection",
+            status: "active",
+            scopes: ["conversations:read", "messages:read", "broadcasts:read"],
+            effective_scopes: ["conversations:read", "messages:read", "broadcasts:read"],
+            actor_type: "delegated",
+            connection: { app: { name: "Claude" }, user: { id: 4, name: "Omar" }, business_name: "Acme" },
+          },
+        }),
+      ),
+    );
+    const list = { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} };
+    const names = async (url: string) => {
+      const r = await post({ Authorization: "Bearer azo_at_app_token_for_core" }, list, url);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name);
+    };
+    const all = await names(MCP);
+    const core = await names(`${MCP}?toolsets=core`);
+    expect(all).toContain("azeer_list_broadcasts");
+    expect(core).toContain("azeer_list_conversations");
+    expect(core).not.toContain("azeer_list_broadcasts");
+    expect(await names(`${MCP}?toolsets=inbox&toolsets=broadcasts`)).toContain("azeer_list_broadcasts");
+  });
+
+  it("refuses an unknown toolset before anything else, naming the valid ones", async () => {
+    mockServer.use(local());
+    const r = await post({}, initialize, `${MCP}?toolsets=core,billing`);
+    expect(r.status).toBe(400);
+    const body = (await r.json()) as { error: { code: number; message: string } };
+    expect(body.error.code).toBe(-32602);
+    expect(body.error.message).toMatch(/billing.*inbox/);
+  });
+
+  it("keeps the OAuth resource the same whatever toolsets are asked for", async () => {
+    mockServer.use(local());
+    const r = await post({}, initialize, `${MCP}?toolsets=core`);
+    expect(r.status).toBe(401);
+    expect(r.headers.get("www-authenticate")).toBe(
+      'Bearer resource_metadata="https://mcp.azeer.test/.well-known/oauth-protected-resource/v1/mcp"',
+    );
   });
 });

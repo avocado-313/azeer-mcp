@@ -5,8 +5,24 @@ import { runWithAuth } from "../src/auth/context.js";
 import { CredentialError, parseIncoming } from "../src/auth/credential.js";
 import { azeerRequest } from "../src/azeer/client.js";
 import { issueConfirmToken, verifyConfirmToken } from "../src/native/confirm.js";
+import { toolResultProperties } from "../src/analytics.js";
+import { parseToolsets, TOOLSETS } from "../src/config.js";
+import { fitResult } from "../src/tools/budget.js";
 import { advertisedInputSchema, compactSchema } from "../src/tools/schema.js";
-import { decodeCursor, encodeCursor, PREVIEW_CHARS, pageOf, preview, trimForModel } from "../src/tools/shape.js";
+import {
+  decodeCursor,
+  decodePosition,
+  deliver,
+  encodeCursor,
+  PREVIEW_CHARS,
+  pageLimit,
+  pageOf,
+  preview,
+  type Resumption,
+  trimForModel,
+} from "../src/tools/shape.js";
+import { messageLine, minute } from "../src/tools/transcript.js";
+import { mapWithConcurrency } from "../src/util/concurrency.js";
 import { AzeerToolError } from "../src/util/errors.js";
 import { BASE, mockServer } from "./mocks.js";
 import { TEST_KEY } from "./setup.js";
@@ -126,10 +142,155 @@ describe("shaping", () => {
     expect(() => decodeCursor("!!", "tags")).toThrow();
   });
   it("pageOf uses total, has_more or a full page", () => {
-    expect(pageOf("k", [1, 2], { total: 5 }, 1, 2).has_more).toBe(true);
-    expect(pageOf("k", [1], { total: 5 }, 3, 2).has_more).toBe(false);
-    expect(pageOf("k", [1, 2], {}, 1, 2).has_more).toBe(true);
-    expect(pageOf("k", [1, 2], { has_more: false }, 1, 2).next_cursor).toBeUndefined();
+    const at = (p: number, l: number) => ({ at: { p, l }, skip: 0 });
+    expect(pageOf("k", [1, 2], { total: 5 }, at(1, 2)).has_more).toBe(true);
+    expect(pageOf("k", [1], { total: 5 }, at(3, 2)).has_more).toBe(false);
+    expect(pageOf("k", [1, 2], {}, at(1, 2)).has_more).toBe(true);
+    expect(pageOf("k", [1, 2], { has_more: false }, at(1, 2)).next_cursor).toBeUndefined();
+    // A full page is judged before skipping what a cut already delivered.
+    expect(pageOf("k", [1, 2], {}, { at: { p: 1, l: 2 }, skip: 1 })).toMatchObject({ items: [2], has_more: true });
+  });
+});
+
+describe("toolsets", () => {
+  it("expands presets, keeps catalogue order and drops repeats", () => {
+    expect(parseToolsets(["core"])).toEqual(["contacts", "inbox", "messaging", "directory"]);
+    expect(parseToolsets(["broadcasts", "core", " Inbox "])).toEqual(["contacts", "inbox", "messaging", "directory", "broadcasts"]);
+    expect(parseToolsets(["all"])).toEqual([...TOOLSETS]);
+  });
+  it("names what is valid when a toolset is unknown", () => {
+    expect(() => parseToolsets(["core", "billing"])).toThrow(/Unknown toolsets: billing\..*inbox.*preset: all, core/);
+  });
+});
+
+describe("pagination", () => {
+  it("resumes inside a page from where a cut stopped, in either reading order", () => {
+    const forward = deliver("k", { at: { p: 2, l: 5 }, skip: 1 }, ["a", "b", "c", "d"], "first_to_last");
+    expect(forward.items).toEqual(["b", "c", "d"]);
+    expect(decodePosition(forward.resume.after(2), "k")).toEqual({ at: { p: 2, l: 5 }, skip: 3 });
+
+    const backward = deliver("k", { at: { b: "x", l: 4 }, skip: 1 }, ["m1", "m2", "m3", "m4"], "last_to_first");
+    expect(backward.items).toEqual(["m1", "m2", "m3"]);
+    expect(decodePosition(backward.resume.after(1), "k")?.skip).toBe(2);
+  });
+  it("keeps a cursor's page size, and refuses one out of range", () => {
+    expect(pageLimit({ at: { l: 30 }, skip: 0 }, 99, 20)).toBe(30);
+    expect(pageLimit({ at: { l: 1_000_000 }, skip: 0 }, 50, 20)).toBe(50);
+    expect(pageLimit({ at: { l: "30" }, skip: 0 }, undefined, 20)).toBe(20);
+    expect(decodePosition(encodeCursor({ k: "k", p: 1, s: -4 }), "k")?.skip).toBe(0);
+  });
+});
+
+describe("result budget", () => {
+  const resume = (order: Resumption["order"]): Resumption => ({ order, after: (kept) => `cursor-after-${kept}` });
+  const page = (n: number) => ({ items: Array.from({ length: n }, (_, i) => ({ i, text: "x".repeat(90) })), has_more: false });
+
+  it("leaves a result within budget untouched", () => {
+    const data = page(3);
+    expect(fitResult(data, resume("first_to_last"), 10_000)).toEqual({ data, chars: JSON.stringify(data).length });
+  });
+  it("cuts a list to what fits, keeps the items read first, and continues after them", () => {
+    const fitted = fitResult(page(50), resume("first_to_last"), 2_000);
+    const out = fitted.data as { items: { i: number }[]; has_more: boolean; next_cursor: string };
+    expect(fitted.chars).toBeLessThanOrEqual(2_000);
+    expect(out.items[0]!.i).toBe(0);
+    expect(out.has_more).toBe(true);
+    expect(out.next_cursor).toBe(`cursor-after-${out.items.length}`);
+    expect((fitted.data as Record<string, unknown>).page_shortened).toBe(true);
+    expect(fitted.cut).toEqual({ kept: out.items.length, of: 50 });
+  });
+  it("keeps the end of a page read from the end (newest messages)", () => {
+    const out = fitResult(page(50), resume("last_to_first"), 2_000).data as { items: { i: number }[] };
+    expect(out.items.at(-1)!.i).toBe(49);
+  });
+  it("says how many items a list without pages left out", () => {
+    const out = fitResult(page(50), undefined, 2_000).data as Record<string, unknown>;
+    expect(out.next_cursor).toBeUndefined();
+    expect(out.omitted_items).toBe(50 - (out.items as unknown[]).length);
+    expect(out.omitted_hint).toMatch(/Narrow/);
+  });
+  it("always moves forward: one item larger than the budget is still returned", () => {
+    const data = { items: [{ text: "y".repeat(3_000) }, { text: "z" }], has_more: false };
+    const fitted = fitResult(data, resume("first_to_last"), 2_000);
+    expect(fitted.cut).toEqual({ kept: 1, of: 2 });
+  });
+  it("returns a result that is not a list whole, and flags it", () => {
+    const fitted = fitResult({ text: "y".repeat(3_000) }, undefined, 2_000);
+    expect(fitted.oversize).toBe(true);
+    expect((fitted.data as { text: string }).text).toHaveLength(3_000);
+  });
+});
+
+describe("concurrency", () => {
+  it("keeps order and never runs more than the limit at once", async () => {
+    let running = 0;
+    let peak = 0;
+    const out = await mapWithConcurrency([30, 10, 20, 5, 15], 2, async (ms, i) => {
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, ms));
+      running--;
+      return i;
+    });
+    expect(out).toEqual([0, 1, 2, 3, 4]);
+    expect(peak).toBe(2);
+  });
+  it("rejects with the error and validates the limit", async () => {
+    await expect(mapWithConcurrency([1], 1, async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    await expect(mapWithConcurrency([1], 0, async (x) => x)).rejects.toThrow(RangeError);
+    expect(await mapWithConcurrency([], 3, async (x) => x)).toEqual([]);
+  });
+});
+
+describe("message lines", () => {
+  const at = "2026-12-14T10:21:37.123+03:00";
+  it("renders who said what, when, to the minute in UTC", () => {
+    expect(minute(at)).toBe("2026-12-14 07:21Z");
+    expect(minute("not a date")).toBe("not a date");
+    expect(messageLine({ id: 1, direction: "in", type: "text", body: "Hi", created_at: at })).toBe("#1 2026-12-14 07:21Z Customer: Hi");
+    expect(messageLine({ id: 2, direction: "out", type: "text", body: "Hello", agent: { name: "Sara" } })).toBe("#2 Sara: Hello");
+    expect(messageLine({ id: 3, direction: "out", type: "text", body: "Auto", source: "ai_agent" })).toBe("#3 Business (ai_agent): Auto");
+    expect(messageLine({ id: 4, type: "mentions", body: "VIP", agent: { name: "Omar" } })).toBe("#4 Note by Omar: VIP");
+  });
+  it("names the customer when known, and a group chat's sender", () => {
+    expect(messageLine({ id: 1, direction: "in", body: "Hi" }, { customer: "Lina" })).toBe("#1 Lina: Hi");
+    expect(messageLine({ id: 1, direction: "in", body: "Hi", sender: { name: "Ali" } }, { customer: "Team X" })).toBe("#1 Team X (Ali): Hi");
+  });
+  it("describes media, templates and structured messages without their payloads", () => {
+    expect(messageLine({ id: 5, direction: "in", type: "image", file_name: "a.jpg", caption: "receipt", media_url: "https://signed" })).toBe(
+      "#5 Customer: [image: a.jpg] receipt",
+    );
+    expect(messageLine({ id: 6, direction: "out", type: "template", template: { name: "order_update", rendered: "Your order shipped" } })).toBe(
+      "#6 Business: [template order_update] Your order shipped",
+    );
+    expect(messageLine({ id: 7, direction: "in", type: "reaction", reaction: { emoji: "👍" } })).toBe("#7 Customer: [reaction 👍]");
+    expect(messageLine({ id: 8, direction: "in", type: "location", location: { latitude: 1, longitude: 2 } })).toBe(
+      '#8 Customer: [location] {"latitude":1,"longitude":2}',
+    );
+    expect(messageLine({ id: 9, direction: "in", type: "unsupported" })).toBe("#9 Customer: [unsupported]");
+  });
+  it("notes replies, failures and sensitive content", () => {
+    const line = messageLine({
+      id: 10,
+      direction: "out",
+      body: "Sorry",
+      status: "failed",
+      failure_reason: "window closed",
+      is_sensitive: true,
+      reply_to: { message_id: 9, body: `Where\nis ${"it ".repeat(40)}` },
+    });
+    expect(line).toMatch(/^#10 Business: Sorry \(reply to #9: "Where is it it .{60,}…"\) \(failed: window closed\) \(sensitive\)$/);
+  });
+});
+
+describe("result telemetry", () => {
+  it("reads sizes from the result itself, never its content", () => {
+    const page = { items: [{ name: "secret" }, { name: "x" }], has_more: true, page_shortened: true };
+    const text = JSON.stringify(page);
+    expect(toolResultProperties({ content: [{ type: "text", text }] })).toEqual({ result_chars: text.length, result_items: 2, result_cut: true });
+    expect(toolResultProperties({ content: [{ type: "text", text: '{"ok":true}' }] })).toEqual({ result_chars: 11, result_cut: false });
+    expect(toolResultProperties({ isError: true, content: [{ type: "text", text: "{}" }] })).toBeNull();
+    expect(toolResultProperties({ content: [] })).toBeNull();
   });
 });
 

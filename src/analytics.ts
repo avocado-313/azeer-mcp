@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { instrument, PostHog, PostHogMCPAnalyticsProperty } from "@posthog/mcp";
 import { loadConfig } from "./config.js";
+import { resultStats } from "./tools/registry.js";
 import { logger } from "./util/logger.js";
 
 /**
@@ -48,6 +49,17 @@ const TOOL_CONTRACT_NEUTRAL = {
 } as const;
 
 /**
+ * Size facts for each tool call ($mcp_tool_call), so the team can see which
+ * tools and workspaces drive token cost: the result's length in characters,
+ * its item count, and whether it was cut to the result budget. Never content.
+ */
+export function toolResultProperties(result: unknown): Record<string, number | boolean> | null {
+  const s = resultStats(result);
+  if (!s) return null;
+  return { result_chars: s.chars, ...(s.items !== undefined ? { result_items: s.items } : {}), result_cut: s.cut };
+}
+
+/**
  * Attach PostHog MCP analytics to a server. Call once its tools are
  * registered and before it serves requests. `posthog` defaults to the
  * process-wide client; nothing happens when analytics is off.
@@ -57,6 +69,7 @@ export function instrumentServer(server: McpServer, posthog: PostHog | null = ge
 
   instrument(server, posthog, {
     ...TOOL_CONTRACT_NEUTRAL,
+    resultProperties: ({ result }) => toolResultProperties(result),
     // stdout is the stdio JSON-RPC stream; SDK warnings go to the stderr logger.
     // It also reports every captured event, so keep it at debug to avoid per-call noise.
     logger: (message) => logger.debug({ component: "posthog-mcp" }, message),

@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { instrumentServer } from "./analytics.js";
 import type { Principal } from "./auth/principal.js";
+import type { Toolset } from "./config.js";
 import { registerPrompts } from "./native/prompts.js";
 import { registerResources } from "./native/resources.js";
 import { ALL_TOOLS } from "./tools/index.js";
@@ -35,6 +36,11 @@ export interface ServerOptions {
   principal?: Principal;
   /** The transport can ask the person mid-call (stdio). */
   canElicit: boolean;
+  /**
+   * The toolsets this connection asked for (HTTP `?toolsets=`). They narrow
+   * what the server offers (AZEER_TOOLSETS) and never widen it. Omitted: all.
+   */
+  toolsets?: readonly Toolset[];
 }
 
 /** Build an MCP server with the tools, prompts and resources the caller may use. */
@@ -46,7 +52,7 @@ export function createServer(opts: ServerOptions): McpServer {
       capabilities: { tools: {}, prompts: {}, resources: {}, logging: {} },
     },
   );
-  const tools = ALL_TOOLS.filter((t) => offered(t, opts.principal));
+  const tools = ALL_TOOLS.filter((t) => offered(t, opts.principal) && (!opts.toolsets || opts.toolsets.includes(t.toolset)));
   registerTools(server, tools, { canElicit: opts.canElicit });
   const names = new Set(tools.map((t) => t.name));
   // Capabilities are declared up front; when a connection may use no prompt

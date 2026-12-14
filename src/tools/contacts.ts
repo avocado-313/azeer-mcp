@@ -2,7 +2,7 @@ import { z } from "zod";
 import { azeerRequest, list, seg, single } from "../azeer/client.js";
 import { AzeerToolError } from "../util/errors.js";
 import { cursorArg, cursorList, defined, intId, limitArg, pick } from "./common.js";
-import { pageFromCursor, pageOf } from "./shape.js";
+import { pageOf, pagePosition } from "./shape.js";
 import { type AnyToolSpec, defineTool } from "./registry.js";
 
 /**
@@ -86,8 +86,7 @@ const searchContacts = defineTool({
     limit: limitArg(100, 25),
   },
   handler: async (a, { signal }) => {
-    const page = pageFromCursor("contacts", a.cursor);
-    const limit = a.limit ?? 25;
+    const position = pagePosition("contacts", a.cursor, a.limit, 25);
     const body = defined({
       search: a.search,
       segment_id: a.segment_id,
@@ -99,11 +98,11 @@ const searchContacts = defineTool({
         ? { match: "AND", rules: [{ field_type: "basic", field: "tags", operator: "any_of", values: a.tag_ids.map(String) }] }
         : undefined,
       include: ["tags", "conversation"],
-      page,
-      limit,
+      page: position.at.p,
+      limit: position.at.l,
     });
     const { items, meta } = await list<Record<string, unknown>>("/v2/contacts", { method: "POST", body, idempotent: true, signal });
-    const p = pageOf("contacts", items, meta, page, limit);
+    const p = pageOf("contacts", items, meta, position);
     return {
       ...p,
       items: p.items.map((r) => {

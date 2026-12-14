@@ -8,6 +8,7 @@ import { issueConfirmToken, verifyConfirmToken } from "../native/confirm.js";
 import { AzeerToolError, toErrorPayload } from "../util/errors.js";
 import { logger } from "../util/logger.js";
 import { checkRateLimit } from "../util/ratelimit.js";
+import { fitResult, resumptionOf } from "./budget.js";
 import { advertisedInputSchema } from "./schema.js";
 import { trimForModel } from "./shape.js";
 
@@ -110,16 +111,56 @@ function annotationsFor(spec: AnyToolSpec): ToolAnnotations {
   };
 }
 
+/** Size facts about a tool result, for analytics; never its content. */
+export interface ResultStats {
+  chars: number;
+  items?: number;
+  /** The list was cut to fit the result budget. */
+  cut: boolean;
+}
+
 /**
- * A successful result: the shaped data, always a JSON object, as one text
- * block. There is no structuredContent: no tool declares an outputSchema, so
- * it would repeat the same JSON, and clients that pass the whole result to the
- * model would pay for it twice.
+ * Size facts read from a result itself, so they hold for any copy of it (the
+ * MCP SDK re-parses results before analytics sees them). Undefined for a
+ * result that is not one JSON text block, such as an error.
  */
-function okResult(data: unknown): CallToolResult {
+export function resultStats(result: unknown): ResultStats | undefined {
+  const content = (result as CallToolResult | null)?.content;
+  const block = Array.isArray(content) && content.length === 1 ? content[0] : undefined;
+  if (!block || block.type !== "text" || (result as CallToolResult).isError) return undefined;
+  let body: unknown;
+  try {
+    body = JSON.parse(block.text);
+  } catch {
+    return undefined;
+  }
+  const list = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  return {
+    chars: block.text.length,
+    ...(Array.isArray(list.items) ? { items: list.items.length } : {}),
+    cut: list.page_shortened === true || typeof list.omitted_items === "number",
+  };
+}
+
+/**
+ * A successful result: the shaped data, always a JSON object, within the
+ * result budget (budget.ts), as one text block. There is no
+ * structuredContent: no tool declares an outputSchema, so it would repeat the
+ * same JSON, and clients that pass the whole result to the model would pay for
+ * it twice.
+ */
+function okResult(tool: string, data: unknown): CallToolResult {
+  // Read before shaping: the resumption travels under a symbol key, which shaping drops.
+  const resume = resumptionOf(data);
   const shaped = trimForModel(data, config.maxTextChars);
   const body = shaped !== null && typeof shaped === "object" && !Array.isArray(shaped) ? shaped : { result: shaped ?? null };
-  return { content: [{ type: "text", text: JSON.stringify(body) }] };
+  const fitted = fitResult(body, resume, config.maxResultChars);
+  if (fitted.cut) {
+    logger.info({ tool, chars: fitted.chars, kept: fitted.cut.kept, of: fitted.cut.of }, "result cut to fit the budget");
+  } else if (fitted.oversize) {
+    logger.warn({ tool, chars: fitted.chars, budget: config.maxResultChars }, "result over budget and cannot be cut");
+  }
+  return { content: [{ type: "text", text: JSON.stringify(fitted.data) }] };
 }
 
 function errorResult(err: unknown): CallToolResult {
@@ -129,9 +170,7 @@ function errorResult(err: unknown): CallToolResult {
 const confirmField = z
   .string()
   .optional()
-  .describe(
-    "Leave empty on the first call: you get a preview and a confirm_token. Show the preview to the person and call again with the same arguments plus confirm_token only if they agree.",
-  );
+  .describe("Omit at first: the call returns a preview and a confirm_token. Repeat the same call with it only after the person agreed.");
 
 export interface RegisterOptions {
   /** The transport can ask the person mid-call (stdio). */
@@ -235,11 +274,11 @@ function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOption
                 { signal: extra.signal },
               );
               if (answer.action !== "accept" || answer.content?.confirm !== true) {
-                return okResult({ cancelled: true, message: "The person did not confirm; nothing was done." });
+                return okResult(name, { cancelled: true, message: "The person did not confirm; nothing was done." });
               }
             } else {
               const issued = issueConfirmToken(auth.credential.fingerprint, name, args);
-              return okResult({
+              return okResult(name, {
                 confirmation_required: true,
                 preview,
                 confirm_token: issued.token,
@@ -266,7 +305,7 @@ function registerTool(server: McpServer, spec: AnyToolSpec, opts: RegisterOption
             "write tool invoked",
           );
         }
-        return okResult(data);
+        return okResult(name, data);
       } catch (err) {
         if (!(err instanceof AzeerToolError)) logger.error({ tool: name, err }, "unexpected tool error");
         return errorResult(err);
